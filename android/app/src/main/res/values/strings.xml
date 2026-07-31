@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Tunes</string>
+    <string name="title_activity_main">Tunes</string>
+    <string name="package_name">com.mesob.tunes</string>
+    <string name="custom_url_scheme">com.mesob.tunes</string>
+
+</resources>

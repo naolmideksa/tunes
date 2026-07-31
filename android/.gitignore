@@ -1,0 +1,8 @@
+# Gradle build cache (machine-specific)
+.gradle/
+build/
+local.properties
+
+# IDE
+.idea/
+*.iml

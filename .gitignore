@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+android/app/src/main/assets/public/
+
+# APK artifacts
+*.apk
+
+# IDE / Editor
+.cursor/
+.vscode/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Wrangler local state
+.wrangler/
+
+# Android build caches
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+
+# Sensitive files
+SHA1_FOR_GOOGLE.txt
+*.jks
+android/custom-jdk/
+android/jdk.tar.gz
+android/gradle.zip
