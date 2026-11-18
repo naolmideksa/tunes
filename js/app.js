@@ -533,7 +533,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.addEventListener('error', (e) => {
         if (e.target.tagName === 'IMG' && !e.target.dataset.fallback) {
             e.target.dataset.fallback = '1';
-            e.target.src = 'assets/everywhere.png';
+            e.target.src = '/assets/default.png';
         }
     }, true);
 
@@ -1156,7 +1156,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             btn.disabled = true;
             const originalHTML = btn.innerHTML;
             btn.innerHTML =
-                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg><span>Downloading...</span>';
+                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg>';
 
             try {
                 const { mix, tracks } = await api.getMix(mixId);
@@ -1181,7 +1181,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             btn.disabled = true;
             const originalHTML = btn.innerHTML;
             btn.innerHTML =
-                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg><span>Downloading...</span>';
+                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg>';
 
             try {
                 let playlist, tracks;
@@ -1584,7 +1584,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             btn.disabled = true;
             const originalHTML = btn.innerHTML;
             btn.innerHTML =
-                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg><span>Downloading...</span>';
+                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg>';
 
             try {
                 const { album, tracks } = await api.getAlbum(albumId);
@@ -1599,103 +1599,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
 
-        if (e.target.closest('#add-album-to-playlist-btn')) {
-            const btn = e.target.closest('#add-album-to-playlist-btn');
-            if (btn.disabled) return;
-
-            const albumId = window.location.pathname.split('/')[2];
-            if (!albumId) return;
-
-            try {
-                const { tracks } = await api.getAlbum(albumId);
-
-                if (!tracks || tracks.length === 0) {
-                    const { showNotification } = await loadDownloadsModule();
-                    showNotification('No tracks found in this album.');
-                    return;
-                }
-
-                const modal = document.getElementById('playlist-select-modal');
-                const list = document.getElementById('playlist-select-list');
-                const cancelBtn = document.getElementById('playlist-select-cancel');
-                const overlay = modal.querySelector('.modal-overlay');
-
-                const playlists = await db.getPlaylists(false);
-
-                list.innerHTML =
-                    `
-                    <div class="modal-option create-new-option" style="border-bottom: 1px solid var(--border); margin-bottom: 0.5rem;">
-                        <span style="font-weight: 600; color: var(--primary);">+ Create New Playlist</span>
-                    </div>
-                ` +
-                    playlists
-                        .map(
-                            (p) => `
-                    <div class="modal-option" data-id="${p.id}">
-                        <span>${p.name}</span>
-                    </div>
-                `
-                        )
-                        .join('');
-
-                const closeModal = () => {
-                    modal.classList.remove('active');
-                    cleanup();
-                };
-
-                const handleOptionClick = async (e) => {
-                    const option = e.target.closest('.modal-option');
-                    if (!option) return;
-
-                    if (option.classList.contains('create-new-option')) {
-                        closeModal();
-                        const createModal = document.getElementById('playlist-modal');
-                        document.getElementById('playlist-modal-title').textContent = 'Create Playlist';
-                        document.getElementById('playlist-name-input').value = '';
-                        document.getElementById('playlist-cover-input').value = '';
-                        createModal.dataset.editingId = '';
-                        document.getElementById('csv-import-section').style.display = 'none'; // Hide CSV for simple add
-
-                        // Pass tracks
-                        createModal._pendingTracks = tracks;
-
-                        createModal.classList.add('active');
-                        document.getElementById('playlist-name-input').focus();
-                        return;
-                    }
-
-                    const playlistId = option.dataset.id;
-
-                    try {
-                        await db.addTracksToPlaylist(playlistId, tracks);
-                        const { showNotification } = await loadDownloadsModule();
-                        showNotification(`Added ${tracks.length} tracks to playlist.`);
-                        closeModal();
-                    } catch (err) {
-                        console.error(err);
-                        const { showNotification } = await loadDownloadsModule();
-                        showNotification('Failed to add tracks.');
-                    }
-                };
-
-                const cleanup = () => {
-                    cancelBtn.removeEventListener('click', closeModal);
-                    overlay.removeEventListener('click', closeModal);
-                    list.removeEventListener('click', handleOptionClick);
-                };
-
-                cancelBtn.addEventListener('click', closeModal);
-                overlay.addEventListener('click', closeModal);
-                list.addEventListener('click', handleOptionClick);
-
-                modal.classList.add('active');
-            } catch (error) {
-                console.error('Failed to prepare album for playlist:', error);
-                const { showNotification } = await loadDownloadsModule();
-                showNotification('Failed to load album tracks.');
-            }
-        }
-
         if (e.target.closest('#play-artist-radio-btn')) {
             const btn = e.target.closest('#play-artist-radio-btn');
             if (btn.disabled) return;
@@ -1706,7 +1609,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             btn.disabled = true;
             const originalHTML = btn.innerHTML;
             btn.innerHTML =
-                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg><span>Loading...</span>';
+                '<svg class="animate-spin" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle></svg>';
 
             try {
                 const artist = await api.getArtist(artistId);
@@ -1909,8 +1812,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const performSearch = debounce((query) => {
         ui.addToSearchHistory(query);
         navigate(`/search/${encodeURIComponent(query)}`);
-        const historyEl = document.getElementById('search-history');
-        if (historyEl) historyEl.style.display = 'none';
     }, 300);
 
     searchInput.addEventListener('input', (e) => {
@@ -1921,23 +1822,15 @@ document.addEventListener('DOMContentLoaded', async () => {
             const searchTabs = document.querySelector('.search-tabs');
             if (exploreLanding) { exploreLanding.style.display = ''; ui._renderExploreLanding(); }
             if (searchResultsTitle) searchResultsTitle.style.display = 'none';
-            if (searchTabs) searchTabs.style.display = 'none';
+            if (searchTabs) {
+                searchTabs.style.display = 'none';
+                searchTabs.classList.remove('visible');
+            }
             document.querySelectorAll('.search-tab-content').forEach(el => { el.style.display = 'none'; el.classList.remove('active'); });
             const allContainer = document.getElementById('search-all-container');
             if (allContainer) allContainer.innerHTML = '';
         } else if (query.length > 2) {
             performSearch(query);
-        }
-    });
-
-    searchInput.addEventListener('focus', () => {
-        ui.renderSearchHistory();
-    });
-
-    document.addEventListener('click', (e) => {
-        if (!e.target.closest('.search-bar')) {
-            const historyEl = document.getElementById('search-history');
-            if (historyEl) historyEl.style.display = 'none';
         }
     });
 
@@ -1947,8 +1840,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (query) {
             ui.addToSearchHistory(query);
             navigate(`/search/${encodeURIComponent(query)}`);
-            const historyEl = document.getElementById('search-history');
-            if (historyEl) historyEl.style.display = 'none';
         }
     });
 

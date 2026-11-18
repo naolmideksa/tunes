@@ -156,7 +156,11 @@ export class LosslessAPI {
                 const response = await fetch(url, { signal }).finally(() => { if (timeoutId) clearTimeout(timeoutId); });
 
                 if (response.status === 429) {
-                    console.warn(`Rate limit hit on ${baseUrl}. Trying next instance...`);
+                    console.warn(`Rate limit hit on ${baseUrl}.`);
+                    if (relativePath.startsWith('/search/')) {
+                        const directRes = await this._fetchTidalSearchDirect(relativePath, options);
+                        if (directRes && directRes.ok) return directRes;
+                    }
                     instanceIndex++;
                     await delay(500); // Small delay before trying next instance
                     continue;
@@ -192,7 +196,36 @@ export class LosslessAPI {
             }
         }
 
+        if (relativePath.startsWith('/search/')) {
+            const directRes = await this._fetchTidalSearchDirect(relativePath, options);
+            if (directRes && directRes.ok) return directRes;
+        }
+
         throw lastError || new Error(`All API instances failed for: ${relativePath}`);
+    }
+
+    async _fetchTidalSearchDirect(relativePath, options = {}) {
+        try {
+            const queryStr = relativePath.includes('?') ? relativePath.substring(relativePath.indexOf('?') + 1) : '';
+            const params = new URLSearchParams(queryStr);
+            let typeParam = 'TRACKS';
+            let query = '';
+            if (params.has('s')) { typeParam = 'TRACKS'; query = params.get('s'); }
+            else if (params.has('a')) { typeParam = 'ARTISTS'; query = params.get('a'); }
+            else if (params.has('al')) { typeParam = 'ALBUMS'; query = params.get('al'); }
+            else if (params.has('p')) { typeParam = 'PLAYLISTS'; query = params.get('p'); }
+
+            if (!query) return null;
+
+            const tidalUrl = `https://tidal.com/v1/search?query=${encodeURIComponent(query)}&limit=25&types=${typeParam}&countryCode=US`;
+            return await fetch(tidalUrl, {
+                headers: { 'x-tidal-token': 'CzET4vdadNUFQ5JU' },
+                signal: options.signal
+            });
+        } catch (err) {
+            console.warn('Direct Tidal search fallback failed:', err);
+            return null;
+        }
     }
 
     findSearchSection(source, key, visited) {
@@ -1261,30 +1294,122 @@ export class LosslessAPI {
         URL.revokeObjectURL(url);
     }
 
-    getCoverUrl(id, size = '160') {
+    getCoverUrl(id, size = '320') {
         if (!id) {
-            return 'assets/everywhere.png';
+            return "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3Crect width='1' height='1' fill='%23151715'/%3E%3C/svg%3E";
         }
 
-        if (typeof id === 'string' && (id.startsWith('http') || id.startsWith('blob:') || id.startsWith('assets/'))) {
-            return id;
+        if (typeof id === 'string' && (id.startsWith('http') || id.startsWith('blob:') || id.startsWith('assets/') || id.startsWith('/assets/'))) {
+            return id.startsWith('assets/') ? `/${id}` : id;
+        }
+
+        const validSizes = ['80', '160', '320', '640', '1280'];
+        let s = String(size);
+        if (!validSizes.includes(s)) {
+            const num = parseInt(s, 10);
+            s = isNaN(num) ? '320' : (num <= 80 ? '80' : num <= 240 ? '160' : num <= 480 ? '320' : num <= 960 ? '640' : '1280');
         }
 
         const formattedId = id.replace(/-/g, '/');
-        return `https://resources.tidal.com/images/${formattedId}/${size}x${size}.jpg`;
+        return `https://resources.tidal.com/images/${formattedId}/${s}x${s}.jpg`;
     }
 
-    getArtistPictureUrl(id, size = '160') {
+    getArtistPictureUrl(id, size = '320') {
         if (!id) {
-            return 'assets/everywhere.png';
+            return "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3Crect width='1' height='1' fill='%23151715'/%3E%3C/svg%3E";
         }
 
-        if (typeof id === 'string' && (id.startsWith('blob:') || id.startsWith('assets/'))) {
-            return id;
+        if (typeof id === 'string' && (id.startsWith('http') || id.startsWith('blob:') || id.startsWith('assets/') || id.startsWith('/assets/'))) {
+            return id.startsWith('assets/') ? `/${id}` : id;
+        }
+
+        // Tidal artist assets do not support 640x640 or 1280x1280 (returns 403). Safe sizes: 80, 160, 320.
+        let s = String(size);
+        if (s === '640' || s === '1280' || s === '750') {
+            s = '320';
+        } else if (!['80', '160', '320'].includes(s)) {
+            const num = parseInt(s, 10);
+            s = isNaN(num) ? '320' : (num <= 80 ? '80' : num <= 160 ? '160' : '320');
         }
 
         const formattedId = id.replace(/-/g, '/');
-        return `https://resources.tidal.com/images/${formattedId}/${size}x${size}.jpg`;
+        return `https://resources.tidal.com/images/${formattedId}/${s}x${s}.jpg`;
+    }
+
+    async getRadioStations({ tag = '', query = '', limit = 30 } = {}) {
+        const cacheKey = `radio_stations_${tag}_${query}_${limit}`;
+        const cached = this.cache.get(cacheKey);
+        if (cached) return cached;
+
+        const mirrors = [
+            'https://de1.api.radio-browser.info',
+            'https://nl1.api.radio-browser.info',
+            'https://at1.api.radio-browser.info'
+        ];
+
+        let path = '';
+        if (query) {
+            path = `/json/stations/byname/${encodeURIComponent(query)}?hidebroken=true&order=clickcount&reverse=true&limit=${limit}`;
+        } else if (tag && tag !== 'all') {
+            path = `/json/stations/search?tag=${encodeURIComponent(tag)}&hidebroken=true&order=clickcount&reverse=true&limit=${limit}`;
+        } else {
+            path = `/json/stations/topclick/${limit}`;
+        }
+
+        for (const mirror of mirrors) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 6000);
+                const res = await fetch(`${mirror}${path}`, {
+                    signal: controller.signal,
+                    headers: { 'User-Agent': 'TunesApp/2.0' }
+                });
+                clearTimeout(timeoutId);
+                if (!res.ok) continue;
+                const rawStations = await res.json();
+                const normalized = rawStations
+                    .filter(s => s && (s.url_resolved || s.url) && !s.url_resolved?.endsWith('.m3u8'))
+                    .map(s => this._normalizeRadioStation(s));
+
+                this.cache.set(cacheKey, normalized, 1000 * 60 * 10);
+                return normalized;
+            } catch (err) {
+                console.warn(`[RadioAPI] Mirror ${mirror} failed:`, err.message);
+            }
+        }
+        return [];
+    }
+
+    _normalizeRadioStation(s) {
+        const title = (s.name || 'Live Station').trim();
+        const tags = (s.tags || '').split(',').map(t => t.trim()).filter(Boolean);
+        const genre = tags.slice(0, 2).join(' / ').toUpperCase() || (s.country ? s.country.toUpperCase() : 'LIVE RADIO');
+        const streamUrl = s.url_resolved || s.url;
+        const bitrate = s.bitrate ? `${s.bitrate} kbps` : (s.codec || 'Live');
+        const country = s.country || 'Global';
+
+        return {
+            id: `radio_${s.stationuuid || Math.random().toString(36).slice(2)}`,
+            title: title,
+            artist: `${country} • ${bitrate}`,
+            artists: [{ id: 'radio', name: country }],
+            album: {
+                id: `radio_stream_${s.stationuuid || ''}`,
+                title: genre,
+                cover: s.favicon && s.favicon.startsWith('http') ? s.favicon : ''
+            },
+            audioUrl: streamUrl,
+            duration: Infinity,
+            isRadio: true,
+            codec: s.codec,
+            bitrate: s.bitrate,
+            country: s.country,
+            countryCode: s.countrycode,
+            votes: s.votes,
+            clickcount: s.clickcount,
+            tags: tags,
+            homepage: s.homepage
+        };
     }
 
     async clearCache() {

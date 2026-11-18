@@ -17,6 +17,7 @@ import { isOnline } from './networkMonitor.js';
 import { apiUrl } from './platform.js';
 import { onTrackChanged, pushNowPlaying } from './mediaBridge.js';
 import { isNative } from './platform.js';
+import { getVibrantColorFromImage } from './vibrant-color.js';
 
 export class Player {
     constructor(audioElement, api, quality = 'HI_RES_LOSSLESS') {
@@ -86,12 +87,50 @@ export class Player {
         });
     }
 
+    _updateBarBackground(src, track) {
+        const npBar = document.querySelector('.now-playing-bar');
+        if (!npBar) return;
+        if (!src) {
+            npBar.style.removeProperty('--npb-cover');
+            npBar.style.removeProperty('--npb-color-rgb');
+            return;
+        }
+
+        npBar.style.setProperty('--npb-cover', `url("${src}")`);
+
+        const preHex = track?.album?.vibrantColor || track?.vibrantColor;
+        if (preHex && preHex.startsWith('#') && preHex.length === 7) {
+            const r = parseInt(preHex.slice(1, 3), 16);
+            const g = parseInt(preHex.slice(3, 5), 16);
+            const b = parseInt(preHex.slice(5, 7), 16);
+            npBar.style.setProperty('--npb-color-rgb', `${r}, ${g}, ${b}`);
+            return;
+        }
+
+        const img = new Image();
+        img.crossOrigin = 'Anonymous';
+        img.onload = () => {
+            try {
+                const hex = getVibrantColorFromImage(img);
+                if (hex && hex.startsWith('#') && hex.length === 7) {
+                    const r = parseInt(hex.slice(1, 3), 16);
+                    const g = parseInt(hex.slice(3, 5), 16);
+                    const b = parseInt(hex.slice(5, 7), 16);
+                    npBar.style.setProperty('--npb-color-rgb', `${r}, ${g}, ${b}`);
+                }
+            } catch (e) { /* ignore CORS / canvas errors */ }
+        };
+        img.src = src;
+    }
+
     async _setNowPlayingCover(track) {
         const coverEl = document.querySelector('.now-playing-bar .cover');
         if (!coverEl) return;
         const coverId = track?.album?.cover || track?.cover;
         if (!coverId) {
-            coverEl.src = 'assets/everywhere.png';
+            const fallbackSrc = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3Crect width='1' height='1' fill='%23151715'/%3E%3C/svg%3E";
+            coverEl.src = fallbackSrc;
+            this._updateBarBackground(fallbackSrc, track);
             return;
         }
 
@@ -101,21 +140,28 @@ export class Player {
             let cached = await db.getCachedImage(key);
             if (!cached) cached = await db.getCachedImage(`cover-${coverId}`);
             if (cached) {
-                coverEl.src = URL.createObjectURL(cached);
+                const blobUrl = URL.createObjectURL(cached);
+                coverEl.src = blobUrl;
+                this._updateBarBackground(blobUrl, track);
                 return;
             }
         } catch (e) { /* ignore */ }
 
         if (!isOnline()) {
-            coverEl.src = 'assets/everywhere.png';
+            const offlineSrc = '/assets/default.png';
+            coverEl.src = offlineSrc;
+            this._updateBarBackground(offlineSrc, track);
             return;
         }
 
-        const directUrl = this.api.getCoverUrl(coverId);
+        const directUrl = this.api.getCoverUrl(coverId, '320');
         coverEl.src = directUrl;
+        this._updateBarBackground(directUrl, track);
         coverEl.onerror = () => {
             coverEl.onerror = null;
-            coverEl.src = apiUrl(`/api/image-proxy?url=${encodeURIComponent(directUrl)}`);
+            const proxyUrl = apiUrl(`/api/image-proxy?url=${encodeURIComponent(directUrl)}`);
+            coverEl.src = proxyUrl;
+            this._updateBarBackground(proxyUrl, track);
         };
     }
 
@@ -162,14 +208,8 @@ export class Player {
                     titleEl.innerHTML = `${trackTitle} ${qualityBadge}`;
                 }
                 if (albumEl) {
-                    const albumTitle = track.album?.title || '';
-                    if (albumTitle && albumTitle !== trackTitle) {
-                        albumEl.textContent = albumTitle;
-                        albumEl.style.display = 'block';
-                    } else {
-                        albumEl.textContent = '';
-                        albumEl.style.display = 'none';
-                    }
+                    albumEl.textContent = '';
+                    albumEl.style.display = 'none';
                 }
                 if (artistEl) artistEl.innerHTML = trackArtistsHTML + yearDisplay;
 
@@ -378,21 +418,15 @@ export class Player {
         document.querySelector('.now-playing-bar .title').innerHTML = `${trackTitle} ${createQualityBadgeHTML(track)}`;
         const albumEl = document.querySelector('.now-playing-bar .album');
         if (albumEl) {
-            const albumTitle = track.album?.title || '';
-            if (albumTitle && albumTitle !== trackTitle) {
-                albumEl.textContent = albumTitle;
-                albumEl.style.display = 'block';
-            } else {
-                albumEl.textContent = '';
-                albumEl.style.display = 'none';
-            }
+            albumEl.textContent = '';
+            albumEl.style.display = 'none';
         }
         const artistEl = document.querySelector('.now-playing-bar .artist');
         artistEl.innerHTML = trackArtistsHTML + yearDisplay;
 
         // Always fetch album release date in background to ensure we have the correct year
         // (even if yearDisplay exists, it might be from streamStartDate which is wrong)
-        if (track.album?.id) {
+        if (track.album?.id && !track.isRadio && !track.isTracker) {
             this.loadAlbumYear(track, trackArtistsHTML, artistEl);
         }
 

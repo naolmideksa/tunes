@@ -1,6 +1,6 @@
 //storage.js
 export const apiSettings = {
-    STORAGE_KEY: 'monochrome-api-instances-v6',
+    STORAGE_KEY: 'monochrome-api-instances-v7',
     INSTANCES_URL: 'instances.json',
     SPEED_TEST_CACHE_KEY: 'monochrome-instance-speeds',
     SPEED_TEST_CACHE_DURATION: 1000 * 60 * 60,
@@ -59,12 +59,12 @@ export const apiSettings = {
             console.error('Failed to load instances from GitHub:', error);
             this.defaultInstances = {
                 api: [
+                    'https://monochrome-api.samidy.com',
                     'https://arran.monochrome.tf',
                     'https://api.monochrome.tf',
                     'https://triton.squid.wtf',
                     'https://wolf.qqdl.site',
                     'https://tidal-api.binimum.org',
-                    'https://monochrome-api.samidy.com',
                     'https://hifi-one.spotisaver.net',
                     'https://hifi-two.spotisaver.net',
                     'https://maus.qqdl.site',
@@ -73,6 +73,7 @@ export const apiSettings = {
                     'https://vogel.qqdl.site',
                 ],
                 streaming: [
+                    'https://monochrome-api.samidy.com',
                     'https://arran.monochrome.tf',
                     'https://triton.squid.wtf',
                     'https://wolf.qqdl.site',
@@ -604,6 +605,8 @@ export const homePageSettings = {
     setShowRecommendedAlbums() {},
     shouldShowRecommendedArtists() { return true; },
     setShowRecommendedArtists() {},
+    shouldShowRecommendedPlaylists() { return true; },
+    setShowRecommendedPlaylists() {},
     shouldShowJumpBackIn() { return true; },
     setShowJumpBackIn() {},
 };

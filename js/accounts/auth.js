@@ -370,12 +370,7 @@ export class AuthManager {
             if (user) {
                 authGate.style.display = 'none';
             } else if (this._sessionRestored) {
-                if (this._hasAnyPriorSession()) {
-                    authGate.style.display = 'none';
-                } else {
-                    authGate.style.display = 'flex';
-                    showGateScreen('gate-screen-email');
-                }
+                authGate.style.display = 'none';
             }
             // If session not yet restored, gate stays hidden (display:none from HTML)
         }

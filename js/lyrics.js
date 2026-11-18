@@ -18,6 +18,19 @@ const IS_NATIVE = !!window.__TUNES_NATIVE__;
 const SHADOW_OVERRIDE_CSS = `
     .lyrics-header { display: none !important; }
     .lyrics-footer { display: none !important; }
+    .lyrics-container {
+        font-family: 'Clash Grotesk', -apple-system, sans-serif !important;
+    }
+    .lyrics-line {
+        font-family: 'Clash Grotesk', -apple-system, sans-serif !important;
+        font-weight: 600 !important;
+        letter-spacing: -0.01em !important;
+        color: rgba(220, 220, 197, 0.42) !important;
+    }
+    .lyrics-line.active {
+        color: #00e5ff !important;
+        text-shadow: 0 0 24px rgba(0, 229, 255, 0.4) !important;
+    }
 ` + (IS_NATIVE ? `
     /* Native: kill expensive per-line blur, use opacity dimming only */
     .lyrics-container.blur-inactive-enabled .lyrics-line:not(.active):not(.lyrics-gap) {
@@ -83,9 +96,9 @@ async function _ensureAmLyrics() {
     content.innerHTML = '';
 
     _amLyricsEl = document.createElement('am-lyrics');
-    _amLyricsEl.setAttribute('highlight-color', '#fff');
-    _amLyricsEl.setAttribute('hover-background-color', 'rgba(255,255,255,0.08)');
-    _amLyricsEl.setAttribute('font-family', "'Bricolage Grotesque','DM Sans',sans-serif");
+    _amLyricsEl.setAttribute('highlight-color', '#00e5ff');
+    _amLyricsEl.setAttribute('hover-background-color', 'rgba(0,229,255,0.08)');
+    _amLyricsEl.setAttribute('font-family', "'Clash Grotesk', -apple-system, sans-serif");
     _amLyricsEl.setAttribute('autoscroll', '');
     _amLyricsEl.setAttribute('interpolate', '');
     _amLyricsEl.setAttribute('blur-inactive', '');
@@ -286,6 +299,22 @@ export async function updateLyricsTrack(track, api) {
 export function initLyricsOverlayGestures() {
     const overlay = _getOverlay();
     if (!overlay) return;
+
+    const closeBtn = document.getElementById('close-lyrics-fullscreen-btn');
+    if (closeBtn) {
+        closeBtn.onclick = (e) => {
+            e.stopPropagation();
+            closeLyricsFullscreen();
+        };
+    }
+
+    const grabber = document.getElementById('close-lyrics-grabber');
+    if (grabber) {
+        grabber.onclick = (e) => {
+            e.stopPropagation();
+            closeLyricsFullscreen();
+        };
+    }
 
     overlay.addEventListener('touchstart', (e) => {
         _swipeStartX = e.touches[0].clientX;

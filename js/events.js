@@ -110,6 +110,14 @@ export function initializePlayerEvents(player, audioPlayer, scrobbler, ui) {
     let _lastTimeText = '';
     const _syncProgressBar = () => {
         const { currentTime, duration } = audioPlayer;
+        const isLive = player.currentTrack?.isRadio || !isFinite(duration);
+        if (isLive) {
+            _progressFill.style.width = '100%';
+            _currentTimeEl.textContent = 'LIVE';
+            const totalDurationEl = document.getElementById('total-duration');
+            if (totalDurationEl) totalDurationEl.textContent = 'ON AIR';
+            return;
+        }
         if (!duration) return;
         _progressFill.style.width = `${(currentTime / duration) * 100}%`;
         const timeText = formatTime(currentTime);
@@ -156,7 +164,13 @@ export function initializePlayerEvents(player, audioPlayer, scrobbler, ui) {
 
     audioPlayer.addEventListener('loadedmetadata', () => {
         const totalDurationEl = document.getElementById('total-duration');
-        totalDurationEl.textContent = formatTime(audioPlayer.duration);
+        if (totalDurationEl) {
+            if (player.currentTrack?.isRadio || !isFinite(audioPlayer.duration)) {
+                totalDurationEl.textContent = 'ON AIR';
+            } else {
+                totalDurationEl.textContent = formatTime(audioPlayer.duration);
+            }
+        }
         player.updateMediaSessionPositionState();
     });
 
@@ -1225,6 +1239,10 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
                 }
             }
 
+            if (!item && actionBtn.dataset.id) {
+                item = { id: actionBtn.dataset.id, uuid: actionBtn.dataset.id, title: itemElement?.querySelector('.card-title, .hero-title')?.textContent || 'Item' };
+            }
+
             if (item) {
                 await handleTrackAction(action, item, player, api, lyricsManager, type, ui, scrobbler);
             }
@@ -1292,7 +1310,7 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
         }
         if (trackItem && !trackItem.dataset.queueIndex && !e.target.closest('.remove-from-playlist-btn')) {
             const parentList = trackItem.closest('.track-list');
-            const isSearchContext = parentList?.closest('#search-tracks-container, #search-all-container, #home-recommended-songs, #home-trending-tracks');
+            const isSearchContext = parentList?.closest('#search-tracks-container, #search-all-container, #home-trending-tracks');
             const allTrackElements = Array.from(parentList.querySelectorAll('.track-item'));
             const trackList = allTrackElements.map((el) => trackDataStore.get(el)).filter(Boolean);
 
@@ -1318,6 +1336,24 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
                 return;
             }
 
+            // Handle clicking a boxy song card
+            if (card.dataset.trackId) {
+                const parent = card.closest('#home-recommended-songs');
+                const allSongCards = parent ? Array.from(parent.querySelectorAll('.card[data-track-id]')) : [];
+                const allTracks = allSongCards.map(c => trackDataStore.get(c)).filter(Boolean);
+                const track = trackDataStore.get(card);
+                if (track) {
+                    if (allTracks.length > 1) {
+                        const idx = allTracks.findIndex(t => t.id == track.id);
+                        player.setQueue(allTracks, idx >= 0 ? idx : 0);
+                        player.playTrackFromQueue();
+                    } else {
+                        player.playWithMix(track);
+                    }
+                    return;
+                }
+            }
+
             const href = card.dataset.href;
             if (href) {
                 if (e.target.closest('a')) return;
@@ -1325,6 +1361,15 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
 
                 navigate(href);
             }
+        }
+    });
+
+    document.addEventListener('click', (e) => {
+        if (e.target.closest('.brand-header-logo')) {
+            e.preventDefault();
+            navigate('/');
+            const mainContent = document.querySelector('.main-content');
+            if (mainContent) mainContent.scrollTop = 0;
         }
     });
 

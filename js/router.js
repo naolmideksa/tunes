@@ -14,14 +14,7 @@ export function navigate(path) {
 
 export function createRouter(ui) {
     const router = async () => {
-        const { authManager } = window.__tunesRefs || {};
-        if (!isNative && authManager && authManager._sessionRestored && !authManager.user) {
-            if (authManager._hasAnyPriorSession?.() || localStorage.getItem('tunes_was_signed_in') === 'true') {
-                /* allow navigation for previously authenticated users */
-            } else {
-                return;
-            }
-        }
+        // Navigation is always allowed without mandatory login gate
 
         if (window.location.hash && window.location.hash.length > 1) {
             const hash = window.location.hash.substring(1);
@@ -68,6 +61,9 @@ export function createRouter(ui) {
                 case 'library':
                     await ui.renderLibraryPage();
                     break;
+                case 'downloads':
+                    await ui.renderDownloadsPage();
+                    break;
                 case 'recent':
                     window.history.replaceState(null, '', '/library');
                     await ui.renderLibraryPage();
@@ -76,13 +72,17 @@ export function createRouter(ui) {
                     await ui.renderWrappedPage();
                     break;
                 case 'account':
+                case 'settings':
                     await ui.renderAccountPage();
                     break;
                 case 'admin':
                     await ui.renderAdminPage();
                     break;
-                case 'settings':
-                    ui.showPage('settings');
+                case 'browse':
+                    await ui.renderBrowsePage();
+                    break;
+                case 'radio':
+                    await ui.renderRadioPage();
                     break;
                 case 'explore':
                     await ui.renderSearchPage('');

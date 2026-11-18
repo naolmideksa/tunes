@@ -29,12 +29,14 @@ export function initializeUIInteractions(player, api, ui) {
     let draggedQueueIndex = null;
 
     // Sidebar mobile
-    hamburgerBtn.addEventListener('click', () => {
-        sidebar.classList.add('is-open');
-        sidebarOverlay.classList.add('is-visible');
-        const backBtn = document.getElementById('mobile-back-btn');
-        if (backBtn) backBtn.style.display = 'none';
-    });
+    if (hamburgerBtn) {
+        hamburgerBtn.addEventListener('click', () => {
+            sidebar.classList.add('is-open');
+            sidebarOverlay.classList.add('is-visible');
+            const backBtn = document.getElementById('mobile-back-btn');
+            if (backBtn) backBtn.style.display = 'none';
+        });
+    }
 
     const closeSidebar = () => {
         sidebar.classList.remove('is-open');
@@ -159,7 +161,7 @@ export function initializeUIInteractions(player, api, ui) {
                     </div>
                     <div class="track-item-info">
                         <img src="${api.getCoverUrl(track.album?.cover)}"
-                             class="track-item-cover" loading="lazy">
+                             class="track-item-cover" loading="lazy" onerror="window.__imgErr(this)">
                         <div class="track-item-details">
                             <div class="title">${escapeHtml(trackTitle)} ${qualityBadge}</div>
                             <div class="artist">${escapeHtml(trackArtists)}</div>
