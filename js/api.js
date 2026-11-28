@@ -10,6 +10,7 @@ import { trackDateSettings } from './storage.js';
 import { APICache } from './cache.js';
 import { addMetadataToAudio } from './metadata.js';
 import { DashDownloader } from './dash-downloader.js';
+import { tracksStreamerAPI, normalizeTracksTrack, scoreTrackCandidate } from './tracks-api.js';
 
 export const DASH_MANIFEST_UNAVAILABLE_CODE = 'DASH_MANIFEST_UNAVAILABLE';
 
@@ -131,13 +132,23 @@ export class LosslessAPI {
     }
 
     async _doFetchWithRetry(relativePath, options = {}) {
+        // For search, directly query Tidal API first for instantaneous results
+        if (relativePath.startsWith('/search/')) {
+            const directRes = await this._fetchTidalSearchDirect(relativePath, options);
+            if (directRes && directRes.ok) return directRes;
+        }
+
         const type = options.type || 'api';
         const instances = await this.settings.getInstances(type);
-        if (instances.length === 0) {
+        if (!instances || instances.length === 0) {
+            if (relativePath.startsWith('/search/')) {
+                const directRes = await this._fetchTidalSearchDirect(relativePath, options);
+                if (directRes && directRes.ok) return directRes;
+            }
             throw new Error(`No API instances configured for type: ${type}`);
         }
 
-        const maxTotalAttempts = instances.length * 2; // Allow some retries across instances
+        const maxTotalAttempts = Math.min(instances.length, 2); // Try up to 2 instances before falling back
         let lastError = null;
         let instanceIndex = 0;
 
@@ -151,7 +162,7 @@ export class LosslessAPI {
                 if (!signal && type !== 'streaming') {
                     const controller = new AbortController();
                     signal = controller.signal;
-                    timeoutId = setTimeout(() => controller.abort(), 15000);
+                    timeoutId = setTimeout(() => controller.abort(), 2500);
                 }
                 const response = await fetch(url, { signal }).finally(() => { if (timeoutId) clearTimeout(timeoutId); });
 
@@ -162,7 +173,7 @@ export class LosslessAPI {
                         if (directRes && directRes.ok) return directRes;
                     }
                     instanceIndex++;
-                    await delay(500); // Small delay before trying next instance
+                    await delay(200);
                     continue;
                 }
 
@@ -188,11 +199,10 @@ export class LosslessAPI {
                 lastError = new Error(`Request failed with status ${response.status}`);
                 instanceIndex++;
             } catch (error) {
-                if (error.name === 'AbortError') throw error;
+                if (error.name === 'AbortError' && options.signal?.aborted) throw error;
                 lastError = error;
-                console.warn(`Network error on ${baseUrl}: ${error.message}. Trying next instance...`);
+                console.warn(`Network error on ${baseUrl}: ${error.message}.`);
                 instanceIndex++;
-                await delay(200);
             }
         }
 
@@ -202,6 +212,28 @@ export class LosslessAPI {
         }
 
         throw lastError || new Error(`All API instances failed for: ${relativePath}`);
+    }
+
+    async getTidalToken() {
+        if (this._tidalToken && Date.now() < (this._tidalTokenExpires || 0)) {
+            return this._tidalToken;
+        }
+        try {
+            const res = await fetch('https://auth.tidal.com/v1/oauth2/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: 'grant_type=client_credentials&client_id=txNoH4kkV41MfH25&client_secret=' + encodeURIComponent('dQjy0MinCEvxi1O4UmxvxWnDjt4cgHBPw8ll6nYBk98=')
+            });
+            if (res.ok) {
+                const data = await res.json();
+                this._tidalToken = data.access_token;
+                this._tidalTokenExpires = Date.now() + ((data.expires_in || 14400) - 300) * 1000;
+                return this._tidalToken;
+            }
+        } catch (e) {
+            console.warn('[LosslessAPI] Failed to get Tidal OAuth token:', e);
+        }
+        return null;
     }
 
     async _fetchTidalSearchDirect(relativePath, options = {}) {
@@ -217,11 +249,26 @@ export class LosslessAPI {
 
             if (!query) return null;
 
-            const tidalUrl = `https://tidal.com/v1/search?query=${encodeURIComponent(query)}&limit=25&types=${typeParam}&countryCode=US`;
-            return await fetch(tidalUrl, {
-                headers: { 'x-tidal-token': 'CzET4vdadNUFQ5JU' },
-                signal: options.signal
-            });
+            const token = await this.getTidalToken();
+            if (token) {
+                const searchUrl = `https://api.tidal.com/v1/search?query=${encodeURIComponent(query)}&limit=25&types=${typeParam}&countryCode=US`;
+                const res = await fetch(searchUrl, {
+                    headers: { 'Authorization': `Bearer ${token}` },
+                    signal: options.signal
+                });
+                if (res.ok) return res;
+            }
+
+            // Fallback to tracks.monochrome.st search
+            if (typeParam === 'TRACKS') {
+                const res = await fetch(`https://tracks.monochrome.st/search/tracks?q=${encodeURIComponent(query)}&limit=25`, { signal: options.signal });
+                if (res.ok) {
+                    const data = await res.json();
+                    const formatted = { tracks: { items: (data.tracks || []).map(normalizeTracksTrack).filter(Boolean) } };
+                    return new Response(JSON.stringify(formatted), { headers: { 'Content-Type': 'application/json' } });
+                }
+            }
+            return null;
         } catch (err) {
             console.warn('Direct Tidal search fallback failed:', err);
             return null;
@@ -396,8 +443,9 @@ export class LosslessAPI {
         const unique = new Map();
 
         for (const album of albums) {
-            // Key based on title and numberOfTracks (excluding duration and explicit)
-            const key = JSON.stringify([album.title, album.numberOfTracks || 0]);
+            // Key based on normalized title and numberOfTracks (excluding duration and explicit)
+            const normTitle = (album.title || '').trim().toLowerCase();
+            const key = JSON.stringify([normTitle, album.numberOfTracks || 0]);
 
             if (unique.has(key)) {
                 const existing = unique.get(key);
@@ -411,7 +459,18 @@ export class LosslessAPI {
                     continue;
                 }
 
-                // Priority 2: More Metadata Tags (if explicit status is same)
+                // Priority 2: Popularity (canonical album over alternate Atmos/regional masters)
+                const existingPop = existing.popularity || 0;
+                const newPop = album.popularity || 0;
+                if (newPop > existingPop) {
+                    unique.set(key, album);
+                    continue;
+                }
+                if (newPop < existingPop) {
+                    continue;
+                }
+
+                // Priority 3: More Metadata Tags
                 const existingTags = existing.mediaMetadata?.tags?.length || 0;
                 const newTags = album.mediaMetadata?.tags?.length || 0;
 
@@ -570,129 +629,156 @@ export class LosslessAPI {
         const cached = await this.cache.get('album', id);
         if (cached) return cached;
 
-        const response = await this.fetchWithRetry(`/album/?id=${id}`);
-        const jsonData = await response.json();
+        try {
+            const response = await this.fetchWithRetry(`/album/?id=${id}`);
+            const jsonData = await response.json();
 
-        // Unwrap the data property if it exists
-        const data = jsonData.data || jsonData;
+            // Unwrap the data property if it exists
+            const data = jsonData.data || jsonData;
 
-        let album, tracksSection;
+            let album, tracksSection;
 
-        if (data && typeof data === 'object' && !Array.isArray(data)) {
-            // Check for album metadata at root level
-            if ('numberOfTracks' in data || 'title' in data) {
-                album = this.prepareAlbum(data);
-            }
-
-            // Set tracksSection if items exist
-            if ('items' in data) {
-                tracksSection = data;
-
-                // If we still don't have album but have items with tracks, try to extract album from first track
-                if (!album && data.items && data.items.length > 0) {
-                    const firstItem = data.items[0];
-                    const track = firstItem.item || firstItem;
-
-                    // Check if track has album property
-                    if (track && track.album) {
-                        album = this.prepareAlbum(track.album);
-                    }
+            if (data && typeof data === 'object' && !Array.isArray(data)) {
+                // Check for album metadata at root level
+                if ('numberOfTracks' in data || 'title' in data) {
+                    album = this.prepareAlbum(data);
                 }
-            }
-        }
 
-        if (!album) throw new Error('Album not found');
+                // Set tracksSection if items exist
+                if ('items' in data) {
+                    tracksSection = data;
 
-        // If album exists but has no artist, try to extract from tracks
-        if (album && !album.artist && tracksSection?.items && tracksSection.items.length > 0) {
-            const firstTrack = tracksSection.items[0];
-            const track = firstTrack.item || firstTrack;
-            if (track && track.artist) {
-                album = { ...album, artist: track.artist };
-            }
-        }
+                    // If we still don't have album but have items with tracks, try to extract album from first track
+                    if (!album && data.items && data.items.length > 0) {
+                        const firstItem = data.items[0];
+                        const track = firstItem.item || firstItem;
 
-        // If album exists but has no releaseDate, try to extract from tracks
-        if (album && !album.releaseDate && tracksSection?.items && tracksSection.items.length > 0) {
-            const firstTrack = tracksSection.items[0];
-            const track = firstTrack.item || firstTrack;
-
-            if (track) {
-                if (track.album && track.album.releaseDate) {
-                    album = { ...album, releaseDate: track.album.releaseDate };
-                } else if (track.streamStartDate) {
-                    album = { ...album, releaseDate: track.streamStartDate.split('T')[0] };
-                }
-            }
-        }
-
-        let tracks = (tracksSection?.items || []).map((i) => this.prepareTrack(i.item || i));
-
-        // Handle pagination if there are more tracks
-        if (album && album.numberOfTracks > tracks.length) {
-            let offset = tracks.length;
-            const SAFE_MAX_TRACKS = 10000;
-
-            while (tracks.length < album.numberOfTracks && tracks.length < SAFE_MAX_TRACKS) {
-                try {
-                    const nextResponse = await this.fetchWithRetry(`/album/?id=${id}&offset=${offset}&limit=500`);
-                    const nextJson = await nextResponse.json();
-                    const nextData = nextJson.data || nextJson;
-
-                    let nextItems = [];
-
-                    if (nextData.items) {
-                        nextItems = nextData.items;
-                    } else if (Array.isArray(nextData)) {
-                        for (const entry of nextData) {
-                            if (entry && typeof entry === 'object' && 'items' in entry && Array.isArray(entry.items)) {
-                                nextItems = entry.items;
-                                break;
-                            }
+                        // Check if track has album property
+                        if (track && track.album) {
+                            album = this.prepareAlbum(track.album);
                         }
                     }
-
-                    if (!nextItems || nextItems.length === 0) break;
-
-                    const preparedItems = nextItems.map((i) => this.prepareTrack(i.item || i));
-                    if (preparedItems.length === 0) break;
-
-                    // Safeguard: If API ignores offset, it returns the first page again.
-                    // Check if the first new item matches the very first track we have.
-                    if (tracks.length > 0 && preparedItems[0].id === tracks[0].id) {
-                        break;
-                    }
-
-                    // Also check if the first new item matches the last track we have (overlap check)
-                    if (tracks.length > 0 && preparedItems[0].id === tracks[tracks.length - 1].id) {
-                        // If it's just one overlap, maybe we should skip it?
-                        // But usually offset should be precise.
-                        // If we see exact same id as first track, it's definitely a loop.
-                    }
-
-                    tracks = tracks.concat(preparedItems);
-                    offset += preparedItems.length;
-                } catch (error) {
-                    console.error(`Error fetching album tracks at offset ${offset}:`, error);
-                    break;
                 }
             }
-        }
 
-        // Enrich tracks with album releaseDate if available
-        if (album?.releaseDate) {
-            tracks = tracks.map((track) => {
-                if (track.album && !track.album.releaseDate) {
-                    return { ...track, album: { ...track.album, releaseDate: album.releaseDate } };
+            if (album) {
+                // If album exists but has no artist, try to extract from tracks
+                if (!album.artist && tracksSection?.items && tracksSection.items.length > 0) {
+                    const firstTrack = tracksSection.items[0];
+                    const track = firstTrack.item || firstTrack;
+                    if (track && track.artist) {
+                        album = { ...album, artist: track.artist };
+                    }
                 }
-                return track;
-            });
+
+                // If album exists but has no releaseDate, try to extract from tracks
+                if (!album.releaseDate && tracksSection?.items && tracksSection.items.length > 0) {
+                    const firstTrack = tracksSection.items[0];
+                    const track = firstTrack.item || firstTrack;
+
+                    if (track) {
+                        if (track.album && track.album.releaseDate) {
+                            album = { ...album, releaseDate: track.album.releaseDate };
+                        } else if (track.streamStartDate) {
+                            album = { ...album, releaseDate: track.streamStartDate.split('T')[0] };
+                        }
+                    }
+                }
+
+                let tracks = (tracksSection?.items || []).map((i) => this.prepareTrack(i.item || i));
+
+                // Handle pagination if there are more tracks
+                if (album && album.numberOfTracks > tracks.length) {
+                    let offset = tracks.length;
+                    const SAFE_MAX_TRACKS = 10000;
+
+                    while (tracks.length < album.numberOfTracks && tracks.length < SAFE_MAX_TRACKS) {
+                        try {
+                            const nextResponse = await this.fetchWithRetry(`/album/?id=${id}&offset=${offset}&limit=500`);
+                            const nextJson = await nextResponse.json();
+                            const nextData = nextJson.data || nextJson;
+
+                            let nextItems = [];
+
+                            if (nextData.items) {
+                                nextItems = nextData.items;
+                            } else if (Array.isArray(nextData)) {
+                                for (const entry of nextData) {
+                                    if (entry && typeof entry === 'object' && 'items' in entry && Array.isArray(entry.items)) {
+                                        nextItems = entry.items;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (!nextItems || nextItems.length === 0) break;
+
+                            const preparedItems = nextItems.map((i) => this.prepareTrack(i.item || i));
+                            if (preparedItems.length === 0) break;
+
+                            if (tracks.length > 0 && preparedItems[0].id === tracks[0].id) {
+                                break;
+                            }
+
+                            tracks = tracks.concat(preparedItems);
+                            offset += preparedItems.length;
+                        } catch (error) {
+                            console.error(`Error fetching album tracks at offset ${offset}:`, error);
+                            break;
+                        }
+                    }
+                }
+
+                // Enrich tracks with album releaseDate if available
+                if (album?.releaseDate) {
+                    tracks = tracks.map((track) => {
+                        if (track.album && !track.album.releaseDate) {
+                            return { ...track, album: { ...track.album, releaseDate: album.releaseDate } };
+                        }
+                        return track;
+                    });
+                }
+
+                const result = { album, tracks };
+                await this.cache.set('album', id, result);
+                return result;
+            }
+        } catch (err) {
+            console.warn(`[LosslessAPI] /album/?id=${id} failed, trying Tidal direct fallback:`, err);
         }
 
-        const result = { album, tracks };
+        // Direct Tidal metadata fallback for album
+        try {
+            const token = await this.getTidalToken();
+            if (token) {
+                const cleanId = String(id).replace(/^(?:tracks|mono):(?:album:)?/, '');
+                const [albumRes, tracksRes] = await Promise.all([
+                    fetch(`https://api.tidal.com/v1/albums/${cleanId}?countryCode=US`, {
+                        headers: { 'Authorization': `Bearer ${token}` }
+                    }),
+                    fetch(`https://api.tidal.com/v1/albums/${cleanId}/tracks?countryCode=US&limit=50`, {
+                        headers: { 'Authorization': `Bearer ${token}` }
+                    })
+                ]);
+                if (albumRes.ok) {
+                    const rawAlbum = await albumRes.json();
+                    const tracksData = tracksRes.ok ? await tracksRes.json() : { items: [] };
+                    const album = this.prepareAlbum(rawAlbum);
+                    const tracks = (tracksData.items || []).map((t) => {
+                        const prepared = this.prepareTrack(t);
+                        if (!prepared.album) prepared.album = album;
+                        return prepared;
+                    });
+                    const result = { album, tracks };
+                    await this.cache.set('album', id, result);
+                    return result;
+                }
+            }
+        } catch (e) {
+            console.warn('[LosslessAPI] Direct Tidal album fallback failed:', e);
+        }
 
-        await this.cache.set('album', id, result);
-        return result;
+        throw new Error(`Failed to load album details for id ${id}`);
     }
 
     async getPlaylist(id) {
@@ -837,108 +923,166 @@ export class LosslessAPI {
         return result;
     }
 
-    async getArtist(artistId) {
-        const cached = await this.cache.get('artist', artistId);
-        if (cached) return cached;
-
-        const [primaryResponse, contentResponse] = await Promise.all([
-            this.fetchWithRetry(`/artist/?id=${artistId}`),
-            this.fetchWithRetry(`/artist/?f=${artistId}&skip_tracks=true`),
-        ]);
-
-        const primaryJsonData = await primaryResponse.json();
-
-        // Unwrap data property if it exists, then unwrap artist property if it exists
-        let primaryData = primaryJsonData.data || primaryJsonData;
-        const rawArtist = primaryData.artist || (Array.isArray(primaryData) ? primaryData[0] : primaryData);
-
-        if (!rawArtist) throw new Error('Primary artist details not found.');
-
-        const artist = {
-            ...this.prepareArtist(rawArtist),
-            picture: rawArtist.picture || primaryData.cover || null,
-            name: rawArtist.name || 'Unknown Artist',
-        };
-
-        const contentJsonData = await contentResponse.json();
-        // Unwrap data property if it exists
-        const contentData = contentJsonData.data || contentJsonData;
-        const entries = Array.isArray(contentData) ? contentData : [contentData];
-
-        const albumMap = new Map();
-        const trackMap = new Map();
-
-        const isTrack = (v) => v?.id && v.duration && v.album;
-        const isAlbum = (v) => v?.id && 'numberOfTracks' in v;
-
-        const scan = (value, visited = new Set()) => {
-            if (!value || typeof value !== 'object' || visited.has(value)) return;
-            visited.add(value);
-
-            if (Array.isArray(value)) {
-                value.forEach((item) => scan(item, visited));
-                return;
-            }
-
-            const item = value.item || value;
-            if (isAlbum(item)) albumMap.set(item.id, this.prepareAlbum(item));
-            if (isTrack(item)) trackMap.set(item.id, this.prepareTrack(item));
-
-            Object.values(value).forEach((nested) => scan(nested, visited));
-        };
-
-        entries.forEach((entry) => scan(entry));
-
-        // Attempt to find more albums/EPs via search since the direct feed might be limited
-        try {
-            const searchResults = await this.searchAlbums(artist.name);
-            if (searchResults && searchResults.items) {
-                const numericArtistId = Number(artistId);
-
-                for (const item of searchResults.items) {
-                    const itemArtistId = item.artist?.id;
-                    const matchesArtist =
-                        itemArtistId === numericArtistId ||
-                        (Array.isArray(item.artists) && item.artists.some((a) => a.id === numericArtistId));
-
-                    if (matchesArtist && !albumMap.has(item.id)) {
-                        albumMap.set(item.id, item);
-                    }
-                }
-            }
-        } catch (e) {
-            console.warn('Failed to fetch additional albums via search:', e);
-        }
-
-        const rawReleases = Array.from(albumMap.values());
-
-        // Detect variant/edition albums that should be pushed to the bottom
-        const isVariant = (title) =>
+    _organizeArtistReleases(rawReleases) {
+        const isVariant = (title = '') =>
             /\((Explicit|Deluxe|Video|Alternate|Alt|Clean|Edited|Remaster|Anniversary|Platinum|Special|Bonus|Extended|Complete|Collector|Limited|Japan|UK|International|Live|Acoustic|Instrumental|Stripped|Commentary|Tour|Expanded|Super Deluxe|Ultimate)[^)]*\)/i.test(title);
 
         const allReleases = this.deduplicateAlbums(rawReleases).sort((a, b) => {
-            // Primary: non-variant albums first, variant albums last
             const aVariant = isVariant(a.title);
             const bVariant = isVariant(b.title);
             if (aVariant !== bVariant) return aVariant ? 1 : -1;
-            // Secondary: sort by popularity descending
             return (b.popularity || 0) - (a.popularity || 0);
         });
 
         const eps = allReleases.filter((a) => a.type === 'EP' || a.type === 'SINGLE');
         const albums = allReleases.filter((a) => !eps.includes(a));
+        return { albums, eps };
+    }
 
-        const topTracks = Array.from(trackMap.values())
-            .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
-            .slice(0, 15);
+    async getArtist(artistId) {
+        const cached = await this.cache.get('artist_v2', artistId);
+        if (cached) return cached;
 
-        // Enrich tracks with album release dates
-        const tracks = await this.enrichTracksWithAlbumDates(topTracks);
+        try {
+            const [primaryResponse, contentResponse] = await Promise.all([
+                this.fetchWithRetry(`/artist/?id=${artistId}`),
+                this.fetchWithRetry(`/artist/?f=${artistId}&skip_tracks=true`),
+            ]);
 
-        const result = { ...artist, albums, eps, tracks };
+            const primaryJsonData = await primaryResponse.json();
 
-        await this.cache.set('artist', artistId, result);
-        return result;
+            // Unwrap data property if it exists, then unwrap artist property if it exists
+            let primaryData = primaryJsonData.data || primaryJsonData;
+            const rawArtist = primaryData.artist || (Array.isArray(primaryData) ? primaryData[0] : primaryData);
+
+            if (rawArtist) {
+                const artist = {
+                    ...this.prepareArtist(rawArtist),
+                    picture: rawArtist.picture || primaryData.cover || null,
+                    name: rawArtist.name || 'Unknown Artist',
+                };
+
+                const contentJsonData = await contentResponse.json();
+                // Unwrap data property if it exists
+                const contentData = contentJsonData.data || contentJsonData;
+                const entries = Array.isArray(contentData) ? contentData : [contentData];
+
+                const albumMap = new Map();
+                const trackMap = new Map();
+
+                const isTrack = (v) => v?.id && v.duration && v.album;
+                const isAlbum = (v) => v?.id && 'numberOfTracks' in v;
+
+                const scan = (value, visited = new Set()) => {
+                    if (!value || typeof value !== 'object' || visited.has(value)) return;
+                    visited.add(value);
+
+                    if (Array.isArray(value)) {
+                        value.forEach((item) => scan(item, visited));
+                        return;
+                    }
+
+                    const item = value.item || value;
+                    if (isAlbum(item)) albumMap.set(item.id, this.prepareAlbum(item));
+                    if (isTrack(item)) trackMap.set(item.id, this.prepareTrack(item));
+
+                    Object.values(value).forEach((nested) => scan(nested, visited));
+                };
+
+                entries.forEach((entry) => scan(entry));
+
+                // Attempt to find more albums/EPs via search since the direct feed might be limited
+                try {
+                    const searchResults = await this.searchAlbums(artist.name);
+                    if (searchResults && searchResults.items) {
+                        const numericArtistId = Number(artistId);
+
+                        for (const item of searchResults.items) {
+                            const itemArtistId = item.artist?.id;
+                            const matchesArtist =
+                                itemArtistId === numericArtistId ||
+                                (Array.isArray(item.artists) && item.artists.some((a) => a.id === numericArtistId));
+
+                            if (matchesArtist && !albumMap.has(item.id)) {
+                                albumMap.set(item.id, item);
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.warn('Failed to fetch additional albums via search:', e);
+                }
+
+                const { albums, eps } = this._organizeArtistReleases(Array.from(albumMap.values()));
+
+                const topTracks = Array.from(trackMap.values())
+                    .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
+                    .slice(0, 15);
+
+                // Enrich tracks with album release dates
+                const tracks = await this.enrichTracksWithAlbumDates(topTracks);
+
+                const result = { ...artist, albums, eps, tracks };
+
+                await this.cache.set('artist_v2', artistId, result);
+                return result;
+            }
+        } catch (err) {
+            console.warn(`[LosslessAPI] /artist/?id=${artistId} failed, trying Tidal direct fallback:`, err);
+        }
+
+        // Direct Tidal metadata fallback for artist
+        try {
+            const token = await this.getTidalToken();
+            if (token) {
+                const cleanId = String(artistId).replace(/^(?:tracks|mono):(?:artist:)?/, '');
+                const headers = { 'Authorization': `Bearer ${token}` };
+                const [artistRes, topTracksRes, albumsPage1Res, albumsPage2Res, epsRes] = await Promise.all([
+                    fetch(`https://api.tidal.com/v1/artists/${cleanId}?countryCode=US`, { headers }),
+                    fetch(`https://api.tidal.com/v1/artists/${cleanId}/toptracks?countryCode=US&limit=25`, { headers }),
+                    fetch(`https://api.tidal.com/v1/artists/${cleanId}/albums?countryCode=US&limit=50&offset=0&filter=ALBUMS`, { headers }),
+                    fetch(`https://api.tidal.com/v1/artists/${cleanId}/albums?countryCode=US&limit=50&offset=50&filter=ALBUMS`, { headers }),
+                    fetch(`https://api.tidal.com/v1/artists/${cleanId}/albums?countryCode=US&limit=50&offset=0&filter=EPSANDSINGLES`, { headers }),
+                ]);
+                if (artistRes.ok) {
+                    const rawArtist = await artistRes.json();
+                    const topTracksData = topTracksRes.ok ? await topTracksRes.json() : { items: [] };
+                    const albumsPage1 = albumsPage1Res.ok ? await albumsPage1Res.json() : { items: [] };
+                    const albumsPage2 = albumsPage2Res.ok ? await albumsPage2Res.json() : { items: [] };
+                    const epsData = epsRes.ok ? await epsRes.json() : { items: [] };
+
+                    const preparedTracks = (topTracksData.items || []).map((t) => this.prepareTrack(t));
+                    const rawAlbums = [
+                        ...(albumsPage1.items || []),
+                        ...(albumsPage2.items || []),
+                        ...(epsData.items || []),
+                    ];
+                    const releaseMap = new Map();
+                    for (const rawAlbum of rawAlbums) {
+                        if (rawAlbum?.id && !releaseMap.has(rawAlbum.id)) {
+                            releaseMap.set(rawAlbum.id, this.prepareAlbum(rawAlbum));
+                        }
+                    }
+
+                    const { albums, eps } = this._organizeArtistReleases(Array.from(releaseMap.values()));
+
+                    const artist = {
+                        ...this.prepareArtist(rawArtist),
+                        picture: rawArtist.picture || null,
+                        name: rawArtist.name || 'Unknown Artist',
+                        tracks: preparedTracks,
+                        topTracks: preparedTracks,
+                        albums,
+                        eps,
+                    };
+                    await this.cache.set('artist_v2', artistId, artist);
+                    return artist;
+                }
+            }
+        } catch (e) {
+            console.warn('[LosslessAPI] Direct Tidal artist fallback failed:', e);
+        }
+
+        throw new Error(`Failed to load artist details for id ${artistId}`);
     }
 
     async getSimilarArtists(artistId) {
@@ -1088,95 +1232,275 @@ export class LosslessAPI {
         const cached = await this.cache.get('track', cacheKey);
         if (cached) return cached;
 
-        const response = await this.fetchWithRetry(`/info/?id=${id}`, { type: 'api' });
-        const json = await response.json();
-        const data = json.data || json;
+        try {
+            const response = await this.fetchWithRetry(`/info/?id=${id}`, { type: 'api' });
+            if (response && response.ok) {
+                const json = await response.json();
+                const data = json.data || json;
 
-        let track;
-        const items = Array.isArray(data) ? data : [data];
-        const found = items.find((i) => i.id == id || (i.item && i.item.id == id));
+                let track;
+                const items = Array.isArray(data) ? data : [data];
+                const found = items.find((i) => i.id == id || (i.item && i.item.id == id));
 
-        if (found) {
-            track = this.prepareTrack(found.item || found);
-            await this.cache.set('track', cacheKey, track);
-            return track;
+                if (found) {
+                    track = this.prepareTrack(found.item || found);
+                    await this.cache.set('track', cacheKey, track);
+                    return track;
+                }
+            }
+        } catch (err) {
+            console.warn(`[LosslessAPI] /info/?id=${id} failed, trying Tidal direct metadata:`, err);
+        }
+
+        // Direct Tidal metadata fallback
+        try {
+            const token = await this.getTidalToken();
+            if (token) {
+                const cleanId = String(id).replace(/^(?:tracks|mono):(?:track:)?/, '');
+                const res = await fetch(`https://api.tidal.com/v1/tracks/${cleanId}?countryCode=US`, {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    const track = this.prepareTrack(data);
+                    await this.cache.set('track', cacheKey, track);
+                    return track;
+                }
+            }
+        } catch (err) {
+            console.warn('[LosslessAPI] Direct Tidal track metadata failed:', err);
+        }
+
+        // Fallback from tracksStreamerAPI cache
+        const cleanIdStr = String(id).replace(/^(?:tracks|mono):(?:track:)?/, '');
+        if (tracksStreamerAPI.trackCache.has(cleanIdStr)) {
+            const cachedTrack = tracksStreamerAPI.trackCache.get(cleanIdStr);
+            if (cachedTrack) {
+                const track = this.prepareTrack(cachedTrack);
+                await this.cache.set('track', cacheKey, track);
+                return track;
+            }
         }
 
         throw new Error('Track metadata not found');
     }
 
-    async getTrack(id, quality = 'HI_RES_LOSSLESS') {
+    async getTrack(id, quality = 'HIGH') {
         const cacheKey = `${id}_${quality}`;
         const cached = await this.cache.get('track', cacheKey);
         if (cached) return cached;
 
-        const response = await this.fetchWithRetry(`/track/?id=${id}&quality=${quality}`, { type: 'streaming' });
-        const jsonResponse = await response.json();
-        const result = this.parseTrackLookup(this.normalizeTrackResponse(jsonResponse));
+        try {
+            const response = await this.fetchWithRetry(`/track/?id=${id}&quality=${quality}`, { type: 'streaming' });
+            if (response && response.ok) {
+                const jsonResponse = await response.json();
+                const result = this.parseTrackLookup(this.normalizeTrackResponse(jsonResponse));
+                await this.cache.set('track', cacheKey, result);
+                return result;
+            }
+        } catch (e) {
+            console.warn(`[LosslessAPI] getTrack ${id} on instance failed:`, e);
+        }
 
+        // Direct stream info construction fallback
+        const trackMeta = await this.getTrackMetadata(id);
+        const streamUrl = await this.getStreamUrl(trackMeta, quality);
+        const result = {
+            track: trackMeta,
+            info: { url: streamUrl, quality },
+            originalTrackUrl: streamUrl,
+        };
         await this.cache.set('track', cacheKey, result);
         return result;
     }
 
-    async getStreamUrl(trackOrId, quality = 'HI_RES_LOSSLESS') {
+    async getStreamUrl(trackOrId, quality = 'HIGH', options = {}) {
         let track = trackOrId;
         if (typeof trackOrId === 'string' || typeof trackOrId === 'number') {
             try {
                 track = await this.getTrackMetadata(trackOrId);
             } catch (err) {
                 console.warn('Failed to fetch track metadata for stream URL:', err);
-                throw new Error('Track metadata fetch failed');
+                track = { id: String(trackOrId) };
             }
         }
-        
-        const id = track.id;
-        const cacheKey = `stream_${id}_${quality}`;
 
-        if (this.streamCache.has(cacheKey)) {
+        const id = track?.id || String(trackOrId);
+        if (track?.audioUrl && /^https?:\/\//i.test(track.audioUrl) && !track.isRadio) {
+            return track.audioUrl;
+        }
+        const requestedQuality = quality || 'HIGH';
+        const preferDirect = Boolean(options?.preferDirect);
+        const isLocalVite =
+            typeof window !== 'undefined' &&
+            (window.location?.hostname === 'localhost' ||
+                window.location?.hostname === '127.0.0.1' ||
+                window.location?.port === '5173' ||
+                window.location?.port === '3000') &&
+            !window.__TUNES_NATIVE__;
+        const cacheKey = `stream_${id}_${requestedQuality}_${preferDirect ? 'direct' : isLocalVite ? 'local' : 'proxy'}`;
+
+        if (!options?.skipCache && this.streamCache.has(cacheKey)) {
             const entry = this.streamCache.get(cacheKey);
             if (Date.now() - entry.time < 10 * 60 * 1000) return entry.url;
             this.streamCache.delete(cacheKey);
         }
 
-        const artistName = track.artist?.name || (track.artists && track.artists[0]?.name) || '';
-        let title = track.title || '';
-        if (typeof track.title === 'undefined' && track.name) title = track.name;
-        
-        const query = `${title} ${artistName}`.trim();
+        const workerBase = 'https://tunes-music-app.naolmid-tg.workers.dev';
+        const localStreamOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+        const toWorkerStreamUrl = (monoUrl) => {
+            const trackIdPart = String(monoUrl).split('/track/')[1];
+            // On localhost (Vite dev/preview), use local seekable /api/stream proxy (RAM-cached 206 Ranges);
+            // naolmid-tg.workers.dev returns text/html on open-ended browser Range seeks, so outside localhost
+            // prefer direct tracks.monochrome.st unless explicitly disabled.
+            if (isLocalVite && localStreamOrigin) {
+                return trackIdPart
+                    ? `${localStreamOrigin}/api/stream?trackId=${trackIdPart}`
+                    : `${localStreamOrigin}/api/stream?url=${encodeURIComponent(monoUrl)}`;
+            }
+            return monoUrl;
+        };
 
-        const searchRes = await fetch(`https://music-stream-elq-90z.pages.dev/api/search?query=${encodeURIComponent(query)}`);
-        if (!searchRes.ok) throw new Error('Could not find stream for this track');
-        
-        const searchData = await searchRes.json();
-        const results = searchData.tracks || searchData.results || searchData.data?.results;
-        
-        if (!results || results.length === 0) {
-            throw new Error('No stream found for this track');
+        const cleanId = String(id).replace(/^(?:tracks|mono):(?:track:)?/, '');
+
+        // 0. When 320kbps ('HIGH') or 'LOW' is requested for a Tidal numeric track ID,
+        // quickly attempt direct 320kbps AAC/M4A HTTP BTS stream first; automatically fall back to FLAC below if unavailable.
+        if ((requestedQuality === 'HIGH' || requestedQuality === 'LOW') && /^\d{1,12}$/.test(cleanId)) {
+            try {
+                const token = await this.getTidalToken();
+                if (token) {
+                    const infoRes = await fetch(
+                        `https://api.tidal.com/v1/tracks/${cleanId}/playbackinfo?audioquality=${requestedQuality}&playbackmode=STREAM&assetpresentation=FULL&countryCode=US`,
+                        {
+                            headers: { Authorization: `Bearer ${token}` },
+                            signal: AbortSignal.timeout(1500),
+                        }
+                    );
+                    if (infoRes.ok) {
+                        const infoData = await infoRes.json();
+                        if (infoData.assetPresentation === 'FULL' && infoData.manifest) {
+                            const direct320Url = this.extractStreamUrlFromManifest(infoData.manifest);
+                            if (direct320Url && direct320Url.startsWith('http')) {
+                                this.streamCache.set(cacheKey, { url: direct320Url, time: Date.now() });
+                                return direct320Url;
+                            }
+                        }
+                    }
+                }
+            } catch {
+                // Fast silent fallback to FLAC below when 320kbps BTS stream is unreachable
+            }
         }
 
-        const firstResult = results[0];
-        if (!firstResult.encrypted_media_url) {
-            throw new Error('Stream URL missing from result');
-        }
-
-        const proxyUrl = `https://music-stream-elq-90z.pages.dev/api/stream?url=${encodeURIComponent(firstResult.encrypted_media_url)}`;
-
-        let streamUrl = proxyUrl;
+        // 1. Resolve via tracksStreamerAPI (LOSSLESS FLAC fallback when 320kbps isn't available)
+        let resolved = null;
         try {
-            const resolveRes = await fetch(`https://tunes-music-app.naolmid-tg.workers.dev/api/resolve-stream?url=${encodeURIComponent(proxyUrl)}`);
-            if (resolveRes.ok) {
-                const resolveData = await resolveRes.json();
-                if (resolveData.url) streamUrl = resolveData.url;
+            resolved = await tracksStreamerAPI.resolveTrackStream(track, requestedQuality, { track });
+        } catch (err) {
+            console.warn('[LosslessAPI] tracksStreamerAPI resolve error:', err);
+        }
+
+        if (resolved?.url) {
+            const streamUrl = !preferDirect || resolved.rateLimited ? toWorkerStreamUrl(resolved.url) : resolved.url;
+            this.streamCache.set(cacheKey, { url: streamUrl, time: Date.now() });
+            return streamUrl;
+        }
+
+        // 2. Direct Monochrome track candidate fallback
+        if (/^\d{17,20}$/.test(cleanId)) {
+            const monoUrl = `https://tracks.monochrome.st/track/${cleanId}`;
+            const directUrl = preferDirect ? monoUrl : toWorkerStreamUrl(monoUrl);
+            this.streamCache.set(cacheKey, { url: directUrl, time: Date.now() });
+            return directUrl;
+        }
+
+        // 3. Fallback to worker search with candidate scoring (edge-proxied full audio)
+        const artistName =
+            track?.artist?.name ||
+            track?.artists?.[0]?.name ||
+            (typeof track?.artist === 'string' ? track.artist : '');
+        const rawTitle = track?.title || track?.name || '';
+        const strippedTitle = rawTitle
+            .replace(/\s*\((?:feat|featuring|ft|with)\.?[^)]*\)/gi, '')
+            .replace(/\s*\[[^\]]*\]/g, '')
+            .trim();
+        const searchQueries = [...new Set([`${rawTitle} ${artistName}`.trim(), `${strippedTitle} ${artistName}`.trim()].filter(Boolean))];
+
+        for (const q of searchQueries) {
+            try {
+                const workerRes = await fetch(`${workerBase}/api/search?query=${encodeURIComponent(q)}`, {
+                    signal: AbortSignal.timeout(5000),
+                });
+                if (!workerRes.ok) continue;
+
+                const data = await workerRes.json();
+                const items = data.results || data.tracks || [];
+                const scored = items
+                    .filter((item) => item && (item.stream_url || item.media_url))
+                    .map((item) => {
+                        const artistParts = String(item.artist || '')
+                            .split(/[,&]/)
+                            .map((name) => name.trim())
+                            .filter(Boolean)
+                            .map((name) => ({ name }));
+                        return {
+                            item,
+                            score: rawTitle
+                                ? scoreTrackCandidate(
+                                      {
+                                          title: item.title,
+                                          artist: artistParts[0] || { name: item.artist },
+                                          artists: artistParts,
+                                          duration: item.duration,
+                                      },
+                                      track
+                                  )
+                                : 100,
+                        };
+                    })
+                    .filter((entry) => entry.score >= 80)
+                    .sort((a, b) => b.score - a.score);
+
+                if (scored.length > 0) {
+                    const matchedUrl = scored[0].item.stream_url || scored[0].item.media_url;
+                    this.streamCache.set(cacheKey, { url: matchedUrl, time: Date.now() });
+                    return matchedUrl;
+                }
+            } catch (err) {
+                console.warn('[LosslessAPI] Worker search fallback failed:', err);
+            }
+        }
+
+        // 4. Final fallback to Tidal direct playbackinfo ONLY when assetPresentation === 'FULL' (never 30s PREVIEW)
+        try {
+            const token = await this.getTidalToken();
+            if (token && /^\d{1,12}$/.test(cleanId)) {
+                const infoRes = await fetch(
+                    `https://api.tidal.com/v1/tracks/${cleanId}/playbackinfo?audioquality=${requestedQuality}&playbackmode=STREAM&assetpresentation=FULL&countryCode=US`,
+                    {
+                        headers: { Authorization: `Bearer ${token}` },
+                        signal: AbortSignal.timeout(4000),
+                    }
+                );
+                if (infoRes.ok) {
+                    const infoData = await infoRes.json();
+                    if (infoData.assetPresentation === 'FULL' && infoData.manifest) {
+                        const dashUrl = this.extractStreamUrlFromManifest(infoData.manifest);
+                        if (dashUrl) {
+                            this.streamCache.set(cacheKey, { url: dashUrl, time: Date.now() });
+                            return dashUrl;
+                        }
+                    }
+                }
             }
         } catch (e) {
-            console.warn('Could not resolve stream URL cleanly, falling back to proxy redirect', e);
+            console.warn('[LosslessAPI] Direct Tidal playbackinfo fallback failed:', e);
         }
 
-        this.streamCache.set(cacheKey, { url: streamUrl, time: Date.now() });
-        return streamUrl;
+        throw new Error('No full stream found for this track');
     }
 
-    async downloadTrack(id, quality = 'HI_RES_LOSSLESS', filename, options = {}) {
+    async downloadTrack(id, quality = 'HIGH', filename, options = {}) {
         const { onProgress, track } = options;
 
         try {

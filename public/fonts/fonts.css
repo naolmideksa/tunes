@@ -1,4 +1,4 @@
-/* Material Symbols Rounded — bundled locally, full icon set */
+/* Material Symbols Rounded & Outlined — bundled locally, full icon set */
 @font-face {
   font-family: 'Material Symbols Rounded';
   font-style: normal;
@@ -7,8 +7,17 @@
   src: url(../assets/material-symbols-rounded.woff2) format('woff2');
 }
 
-.material-symbols-rounded {
-  font-family: 'Material Symbols Rounded';
+@font-face {
+  font-family: 'Material Symbols Outlined';
+  font-style: normal;
+  font-weight: 100 700;
+  font-display: block;
+  src: url(../assets/material-symbols-rounded.woff2) format('woff2');
+}
+
+.material-symbols-rounded,
+.material-symbols-outlined {
+  font-family: 'Material Symbols Rounded', 'Material Symbols Outlined';
   font-weight: normal;
   font-style: normal;
   font-size: 24px;

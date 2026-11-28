@@ -29,7 +29,7 @@ export async function copyToClipboard(text) {
     }
 }
 
-export const QUALITY = 'HI_RES_LOSSLESS';
+export const QUALITY = 'HIGH';
 
 export const REPEAT_MODE = {
     OFF: 0,
@@ -44,7 +44,7 @@ export const AUDIO_QUALITIES = {
     LOW: 'LOW',
 };
 
-export const QUALITY_PRIORITY = ['HI_RES_LOSSLESS', 'LOSSLESS', 'HIGH', 'LOW'];
+export const QUALITY_PRIORITY = ['HIGH', 'LOSSLESS', 'HI_RES_LOSSLESS', 'LOW'];
 
 export const QUALITY_TOKENS = {
     HI_RES_LOSSLESS: [

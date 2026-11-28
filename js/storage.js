@@ -393,9 +393,9 @@ export const streamingQualitySettings = {
     STORAGE_KEY: 'tunes-streaming-quality',
     getQuality() {
         try {
-            return localStorage.getItem(this.STORAGE_KEY) || 'LOW';
+            return localStorage.getItem(this.STORAGE_KEY) || 'HIGH';
         } catch {
-            return 'LOW';
+            return 'HIGH';
         }
     },
     setQuality(quality) {
@@ -408,9 +408,22 @@ export const streamingQualitySettings = {
 };
 
 export const downloadQualitySettings = {
-    // Downloads ALWAYS use lowest quality — hardcoded, no setting
-    getQuality() { return 'LOW'; },
-    setQuality() {},
+    STORAGE_KEY: 'tunes-download-quality',
+    // Default to 320kbps (HIGH); automatically falls back to LOSSLESS (FLAC) if unavailable
+    getQuality() {
+        try {
+            return localStorage.getItem(this.STORAGE_KEY) || 'HIGH';
+        } catch {
+            return 'HIGH';
+        }
+    },
+    setQuality(quality) {
+        try {
+            localStorage.setItem(this.STORAGE_KEY, quality);
+        } catch (e) {
+            console.error('Failed to save download quality:', e);
+        }
+    },
 };
 
 export const crossfadeSettings = {

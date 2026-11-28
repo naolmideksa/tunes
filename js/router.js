@@ -54,10 +54,17 @@ export function createRouter(ui) {
                 case 'mix':
                     await ui.renderMixPage(param);
                     break;
-                case 'track':
-                    window.history.replaceState(null, '', '/');
+                case 'track': {
+                    const trackParts = (param || '').split('/');
+                    const trackId = trackParts[0];
+                    const isLyrics = trackParts[1] === 'lyrics';
+
                     await ui.renderHomePage();
+                    if (trackId && ui.openTrackView) {
+                        await ui.openTrackView(trackId, isLyrics);
+                    }
                     break;
+                }
                 case 'library':
                     await ui.renderLibraryPage();
                     break;
@@ -79,13 +86,11 @@ export function createRouter(ui) {
                     await ui.renderAdminPage();
                     break;
                 case 'browse':
-                    await ui.renderBrowsePage();
+                case 'explore':
+                    await ui.renderSearchPage('');
                     break;
                 case 'radio':
                     await ui.renderRadioPage();
-                    break;
-                case 'explore':
-                    await ui.renderSearchPage('');
                     break;
                 case 'home':
                     await ui.renderHomePage();

@@ -20,7 +20,7 @@ import { isNative } from './platform.js';
 import { getVibrantColorFromImage } from './vibrant-color.js';
 
 export class Player {
-    constructor(audioElement, api, quality = 'HI_RES_LOSSLESS') {
+    constructor(audioElement, api, quality = 'HIGH') {
         this.audio = audioElement;
         this.api = api;
         this.quality = quality;
@@ -328,37 +328,28 @@ export class Player {
 
         this.preloadAbortController = new AbortController();
         const currentQueue = this.shuffleActive ? this.shuffledQueue : this.queue;
-        const tracksToPreload = [];
+        const nextIndex = this.currentQueueIndex + 1;
+        if (nextIndex >= currentQueue.length) return;
 
-        for (let i = 1; i <= 2; i++) {
-            const nextIndex = this.currentQueueIndex + i;
-            if (nextIndex < currentQueue.length) {
-                tracksToPreload.push({ track: currentQueue[nextIndex], index: nextIndex });
-            }
-        }
+        const track = currentQueue[nextIndex];
+        if (!track || this.preloadCache.has(track.id)) return;
+        const isTracker = track.isTracker || (track.id && String(track.id).startsWith('tracker-'));
+        if (track.isLocal || isTracker || (track.audioUrl && !track.isLocal)) return;
 
-        for (const { track } of tracksToPreload) {
-            if (this.preloadCache.has(track.id)) continue;
-            const isTracker = track.isTracker || (track.id && String(track.id).startsWith('tracker-'));
-            if (track.isLocal || isTracker || (track.audioUrl && !track.isLocal)) continue;
-            try {
-                const streamUrl = await this.api.getStreamUrl(track, this.quality);
-
-                if (this.preloadAbortController.signal.aborted) break;
-
-                this.preloadCache.set(track.id, streamUrl);
-                if (!streamUrl.startsWith('blob:')) {
-                    fetch(streamUrl, { method: 'HEAD', signal: this.preloadAbortController.signal }).catch(() => {});
-                }
-            } catch (error) {
-                if (error.name !== 'AbortError') {
-                    // preload failed silently
-                }
+        try {
+            const streamUrl = await this.api.getStreamUrl(track, this.quality);
+            if (this.preloadAbortController.signal.aborted) return;
+            this.preloadCache.set(track.id, streamUrl);
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                // preload failed silently
             }
         }
     }
 
     _stopCurrentPlayback() {
+        this._pendingSeekTime = null;
+        this._lastSeekAt = 0;
         if (!this.audio.paused) this.audio.pause();
         this.audio.currentTime = 0;
         if (this.dashInitialized) {
@@ -367,7 +358,34 @@ export class Player {
         }
     }
 
-    async playTrackFromQueue(startTime = 0, recursiveCount = 0) {
+    seekToTime(targetSeconds) {
+        if (!Number.isFinite(targetSeconds)) return false;
+        const duration = this.audio.duration;
+        this._lastSeekAt = Date.now();
+
+        if (this.dashInitialized) {
+            const maxDur = Number.isFinite(duration) && duration > 0 ? duration : this.currentTrack?.duration || targetSeconds;
+            const clamped = Math.max(0, Math.min(maxDur, targetSeconds));
+            this.dashPlayer.seek(clamped);
+            this.updateMediaSessionPositionState();
+            return true;
+        }
+
+        if (this.audio.readyState >= 1 && Number.isFinite(duration) && duration > 0) {
+            const clamped = Math.max(0, Math.min(duration, targetSeconds));
+            this._pendingSeekTime = null;
+            this.audio.currentTime = clamped;
+            this.updateMediaSessionPositionState();
+            return true;
+        }
+
+        // Metadata isn't loaded yet — queue seek for loadedmetadata instead of nuking playback
+        const fallbackMax = this.currentTrack?.duration || targetSeconds;
+        this._pendingSeekTime = Math.max(0, Math.min(fallbackMax, targetSeconds));
+        return false;
+    }
+
+    async playTrackFromQueue(startTime = 0, retryCount = 0) {
         const currentQueue = this.shuffleActive ? this.shuffledQueue : this.queue;
         if (this.currentQueueIndex < 0 || this.currentQueueIndex >= currentQueue.length) {
             return;
@@ -387,7 +405,8 @@ export class Player {
         } else {
             this.cancelCrossfade();
         }
-        this._playRetryCount = 0;
+        this._playRetryCount = retryCount;
+        this._isLoadingTrack = true;
         this._dashErrorCount = 0;
         if (!wasCrossfading) {
             this.audio.volume = this.userVolume;
@@ -459,6 +478,7 @@ export class Player {
             try {
                 await this._setSourceAndPlay(blobUrl, startTime);
                 if (gen !== this._playGeneration) return;
+                this._isLoadingTrack = false;
                 this.preloadNextTracks();
                 return;
             } catch (playErr) {
@@ -468,11 +488,13 @@ export class Player {
                 try {
                     await this._setSourceAndPlay(blobUrl, startTime);
                     if (gen !== this._playGeneration) return;
+                    this._isLoadingTrack = false;
                     this.preloadNextTracks();
                     return;
                 } catch (retryErr) {
                     console.error('Cached playback retry failed:', retryErr);
                     URL.revokeObjectURL(blobUrl);
+                    this._isLoadingTrack = false;
                     const { showNotification } = await import('./downloads.js');
                     showNotification('Playback error — try re-downloading this track');
                     return;
@@ -481,6 +503,7 @@ export class Player {
         }
 
         if (isOffline) {
+            this._isLoadingTrack = false;
             const { showNotification } = await import('./downloads.js');
             showNotification('Track not available offline');
             return;
@@ -538,10 +561,14 @@ export class Player {
                     this.dashInitialized = false;
                 }
 
-                if (this.preloadCache.has(track.id)) {
+                if (this.preloadCache.has(track.id) && this._playRetryCount === 0) {
                     streamUrl = this.preloadCache.get(track.id);
                 } else {
-                    streamUrl = await this.api.getStreamUrl(track, this.quality);
+                    const targetQuality = this._playRetryCount > 0 && this.quality !== 'LOSSLESS' ? 'LOSSLESS' : (this.quality || 'HIGH');
+                    streamUrl = await this.api.getStreamUrl(track, targetQuality, {
+                        preferDirect: this._playRetryCount % 2 === 1,
+                        skipCache: this._playRetryCount > 0,
+                    });
                 }
 
                 if (!streamUrl) {
@@ -560,7 +587,7 @@ export class Player {
                         const downloader = new DashDownloader();
                         const audioBlob = await downloader.downloadDashStream(streamUrl);
                         if (gen !== this._playGeneration) return;
-                        try { await db.cacheTrackBlob(track.id, audioBlob); } catch (ce) { console.warn('Auto-cache failed:', ce); }
+                        try { await db.cacheTrackBlob(track.id, audioBlob, { pinned: false, quality: this.quality || 'HIGH' }); } catch (ce) { console.warn('Auto-cache failed:', ce); }
                         streamUrl = URL.createObjectURL(audioBlob);
                     } else if (!streamUrl) {
                         throw new Error('No stream URL available');
@@ -568,7 +595,9 @@ export class Player {
 
                     await this._setSourceAndPlay(streamUrl, startTime);
                     if (gen !== this._playGeneration) return;
-                    if (gen !== this._playGeneration) return;
+                    if (!track.isLocal && !track.isTracker && !track.isRadio && !String(streamUrl).startsWith('blob:')) {
+                        setTimeout(() => this._autoCacheStreamedTrack(track, streamUrl, this.quality || 'HIGH', gen), 2500);
+                    }
                 } else {
                     if (streamUrl && streamUrl.startsWith('blob:')) {
                         try {
@@ -580,7 +609,7 @@ export class Player {
                                 this.dashInitialized = true;
                             }
 
-                            await this._waitForCanPlay(8000);
+                            await this._waitForCanPlay(20000);
                             if (gen !== this._playGeneration) return;
 
                             if (startTime > 0) this.dashPlayer.seek(startTime);
@@ -603,19 +632,26 @@ export class Player {
                     if (!this.dashInitialized) {
                         await this._setSourceAndPlay(streamUrl, startTime);
                         if (gen !== this._playGeneration) return;
+                        if (!track.isLocal && !track.isTracker && !track.isRadio && streamUrl && !String(streamUrl).startsWith('blob:')) {
+                            setTimeout(() => this._autoCacheStreamedTrack(track, streamUrl, this.quality || 'HIGH', gen), 2500);
+                        }
                     }
                 }
             }
 
             this._playRetryCount = 0;
+            this._isLoadingTrack = false;
             if (gen !== this._playGeneration) return;
-            this.preloadNextTracks();
+            setTimeout(() => {
+                if (gen === this._playGeneration) this.preloadNextTracks();
+            }, 1500);
         } catch (error) {
             console.error(`Could not play track: ${trackTitle}`, error);
 
             if (error?.name === 'NotAllowedError' || error?.message?.includes('NotAllowedError')) {
                 console.warn('Autoplay blocked - waiting for user interaction');
                 this._playRetryCount = 0;
+                this._isLoadingTrack = false;
                 return;
             }
 
@@ -628,21 +664,52 @@ export class Player {
                 this.api.cache.delete('track', `${track.id}_${this.quality}`);
             }
 
-            this._playRetryCount++;
-            if (this._playRetryCount > this._maxPlayRetries) {
+            const nextRetry = this._playRetryCount + 1;
+            if (nextRetry > this._maxPlayRetries) {
                 this._playRetryCount = 0;
-                showNotification(`Couldn't play "${trackTitle}" after multiple attempts.`);
+                this._isLoadingTrack = false;
+                console.warn(`Unable to play "${trackTitle}" after ${this._maxPlayRetries} attempts.`);
                 return;
             }
-            const retryDelay = Math.min(this._playRetryCount * 2000, 8000);
-            if (this._playRetryCount === 1) {
-                showNotification(`Loading "${trackTitle}"…`);
-            }
-            console.warn(`Retrying "${trackTitle}" (attempt ${this._playRetryCount}/${this._maxPlayRetries}) in ${retryDelay / 1000}s...`);
+            this._playRetryCount = nextRetry;
+            const retryDelay = nextRetry === 1 ? 300 : Math.min(nextRetry * 1500, 6000);
+            console.warn(`Retrying "${trackTitle}" (attempt ${nextRetry}/${this._maxPlayRetries}) via fallback in ${retryDelay}ms...`);
             setTimeout(() => {
                 if (gen !== this._playGeneration) return;
-                this.playTrackFromQueue(startTime, recursiveCount);
+                this.playTrackFromQueue(startTime, nextRetry);
             }, retryDelay);
+        }
+    }
+
+    async _autoCacheStreamedTrack(track, streamUrl, quality, gen) {
+        try {
+            if (!track?.id || !streamUrl || String(streamUrl).startsWith('blob:')) return;
+            if (track.isLocal || track.isTracker || track.isRadio) return;
+            if (gen !== this._playGeneration) return;
+
+            const alreadyCached = await db.isTrackCached(track.id);
+            if (alreadyCached || gen !== this._playGeneration) return;
+
+            const controller = new AbortController();
+            const res = await fetch(streamUrl, {
+                cache: 'force-cache',
+                signal: controller.signal,
+            });
+            if (!res.ok) return;
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html') || ct.includes('application/json')) return;
+
+            const blob = await res.blob();
+            if (!blob || blob.size < 16384) return;
+
+            await db.cacheTrackBlob(track.id, blob, {
+                pinned: false,
+                quality: quality || 'HIGH',
+            });
+        } catch (err) {
+            if (err?.name !== 'AbortError') {
+                console.warn('[Player] Stream auto-cache skipped:', err?.message || err);
+            }
         }
     }
 
@@ -660,12 +727,12 @@ export class Player {
         this.applyReplayGain();
         this.audio.src = url;
         this.audio.load();
-        await this._waitForCanPlay(8000);
+        await this._waitForCanPlay(20000);
         if (startTime > 0) this.audio.currentTime = startTime;
         await this.audio.play();
     }
 
-    _waitForCanPlay(timeoutMs = 8000) {
+    _waitForCanPlay(timeoutMs = 20000) {
         return new Promise((resolve, reject) => {
             if (this.audio.readyState >= 3) { resolve(); return; }
             const cleanup = () => {
@@ -798,15 +865,13 @@ export class Player {
 
     seekBackward(seconds = 10) {
         const newTime = Math.max(0, this.audio.currentTime - seconds);
-        this.audio.currentTime = newTime;
-        this.updateMediaSessionPositionState();
+        this.seekToTime(newTime);
     }
 
     seekForward(seconds = 10) {
-        const duration = this.audio.duration || 0;
+        const duration = this.audio.duration || this.currentTrack?.duration || 0;
         const newTime = Math.min(duration, this.audio.currentTime + seconds);
-        this.audio.currentTime = newTime;
-        this.updateMediaSessionPositionState();
+        this.seekToTime(newTime);
     }
 
     toggleShuffle() {

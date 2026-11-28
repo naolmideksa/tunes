@@ -873,14 +873,195 @@ export class MusicDatabase {
     /* ── Cached-audio helpers (in-app download / offline playback) ──── */
 
     /**
-     * Store an audio Blob in IndexedDB so the track can be played offline.
+     * Store an audio Blob in IndexedDB for 2-tier caching:
+     * - Tier 1 (pinned: false): Auto stream cache (LRU-evicted cleanly)
+     * - Tier 2 (pinned: true): Explicit in-app offline downloads (protected)
      * @param {string} trackId
-     * @param {Blob} blob  – the audio data
+     * @param {Blob} blob
+     * @param {{ pinned?: boolean, quality?: string }} options
      */
-    async cacheTrackBlob(trackId, blob) {
+    async cacheTrackBlob(trackId, blob, options = {}) {
+        const key = String(trackId);
+        let existing = null;
+        try {
+            existing = await this.performTransaction('cached_audio', 'readonly', (store) => store.get(key));
+        } catch {
+            existing = null;
+        }
+
+        const isPinned = Boolean(options?.pinned || existing?.pinned);
+        const now = Date.now();
+        const record = {
+            id: key,
+            blob,
+            sizeBytes: blob?.size || 0,
+            pinned: isPinned,
+            quality: options?.quality || existing?.quality || 'HIGH',
+            cachedAt: existing?.cachedAt || now,
+            lastAccessedAt: now,
+        };
+
+        await this.performTransaction('cached_audio', 'readwrite', (store) => store.put(record));
+
+        if (!isPinned) {
+            this.evictAutoCache().catch(() => {});
+        }
+    }
+
+    /**
+     * Retrieve full cached audio record metadata + Blob.
+     */
+    async getCachedAudioRecord(trackId) {
+        const key = String(trackId);
+        const entry = await this.performTransaction('cached_audio', 'readonly', (store) => store.get(key));
+        return entry || null;
+    }
+
+    /**
+     * Promote an already auto-cached track to pinned offline download in zero bytes.
+     */
+    async promoteTrackToPinned(trackId, quality = null) {
+        const key = String(trackId);
+        const existing = await this.getCachedAudioRecord(key);
+        if (!existing || !existing.blob) return false;
         await this.performTransaction('cached_audio', 'readwrite', (store) =>
-            store.put({ id: String(trackId), blob, cachedAt: Date.now() })
+            store.put({
+                ...existing,
+                pinned: true,
+                quality: quality || existing.quality || 'HIGH',
+                sizeBytes: existing.sizeBytes || existing.blob?.size || 0,
+                lastAccessedAt: Date.now(),
+            })
         );
+        return true;
+    }
+
+    /**
+     * Keep unpinned Tier-1 stream cache within bounded size/count (LRU).
+     * Never evicts pinned offline downloads.
+     */
+    async evictAutoCache(maxBytes = 250 * 1024 * 1024, maxCount = 25) {
+        const db = await this._getValidDb();
+        const entries = await new Promise((resolve) => {
+            const tx = db.transaction('cached_audio', 'readonly');
+            const store = tx.objectStore('cached_audio');
+            const list = [];
+            const req = store.openCursor();
+            req.onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                    const val = cursor.value;
+                    if (!val?.pinned) {
+                        list.push({
+                            id: val.id,
+                            size: val.sizeBytes || val.blob?.size || 0,
+                            ts: val.lastAccessedAt || val.cachedAt || 0,
+                        });
+                    }
+                    cursor.continue();
+                } else {
+                    resolve(list);
+                }
+            };
+            req.onerror = () => resolve([]);
+        });
+
+        let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
+        if (entries.length <= maxCount && totalBytes <= maxBytes) return;
+
+        // Sort oldest-accessed first for eviction
+        entries.sort((a, b) => a.ts - b.ts);
+        const toDelete = [];
+        let remainingCount = entries.length;
+        for (const item of entries) {
+            if (remainingCount <= maxCount && totalBytes <= maxBytes) break;
+            toDelete.push(item.id);
+            totalBytes -= item.size;
+            remainingCount -= 1;
+        }
+
+        if (toDelete.length === 0) return;
+        await new Promise((resolve) => {
+            const tx = db.transaction('cached_audio', 'readwrite');
+            const store = tx.objectStore('cached_audio');
+            toDelete.forEach((id) => store.delete(id));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        });
+    }
+
+    /**
+     * Return Offline Vault + Auto Stream Cache statistics without keeping all blobs in RAM.
+     */
+    async getCacheStats() {
+        const db = await this._getValidDb();
+        return new Promise((resolve) => {
+            const tx = db.transaction('cached_audio', 'readonly');
+            const store = tx.objectStore('cached_audio');
+            let pinnedBytes = 0;
+            let autoBytes = 0;
+            let pinnedCount = 0;
+            let autoCount = 0;
+            const req = store.openCursor();
+            req.onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                    const val = cursor.value;
+                    const sz = val?.sizeBytes || val?.blob?.size || 0;
+                    if (val?.pinned) {
+                        pinnedBytes += sz;
+                        pinnedCount += 1;
+                    } else {
+                        autoBytes += sz;
+                        autoCount += 1;
+                    }
+                    cursor.continue();
+                } else {
+                    resolve({
+                        totalBytes: pinnedBytes + autoBytes,
+                        pinnedBytes,
+                        autoBytes,
+                        pinnedCount,
+                        autoCount,
+                    });
+                }
+            };
+            req.onerror = () =>
+                resolve({ totalBytes: 0, pinnedBytes: 0, autoBytes: 0, pinnedCount: 0, autoCount: 0 });
+        });
+    }
+
+    /**
+     * Clear only Tier-1 unpinned stream cache (preserves all downloaded tracks).
+     */
+    async clearAutoCache() {
+        const db = await this._getValidDb();
+        const idsToDelete = await new Promise((resolve) => {
+            const tx = db.transaction('cached_audio', 'readonly');
+            const store = tx.objectStore('cached_audio');
+            const ids = [];
+            const req = store.openCursor();
+            req.onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (cursor) {
+                    if (!cursor.value?.pinned) ids.push(cursor.value.id);
+                    cursor.continue();
+                } else {
+                    resolve(ids);
+                }
+            };
+            req.onerror = () => resolve([]);
+        });
+
+        if (idsToDelete.length === 0) return 0;
+        await new Promise((resolve) => {
+            const tx = db.transaction('cached_audio', 'readwrite');
+            const store = tx.objectStore('cached_audio');
+            idsToDelete.forEach((id) => store.delete(id));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        });
+        return idsToDelete.length;
     }
 
     /**
@@ -888,10 +1069,14 @@ export class MusicDatabase {
      * Returns the Blob, or null if not cached.
      */
     async getCachedTrackBlob(trackId) {
-        const entry = await this.performTransaction('cached_audio', 'readonly', (store) =>
-            store.get(String(trackId))
-        );
-        return entry ? entry.blob : null;
+        const key = String(trackId);
+        const entry = await this.performTransaction('cached_audio', 'readonly', (store) => store.get(key));
+        if (!entry) return null;
+        // Touch LRU timestamp in background without blocking playback start
+        this.performTransaction('cached_audio', 'readwrite', (store) =>
+            store.put({ ...entry, lastAccessedAt: Date.now() })
+        ).catch(() => {});
+        return entry.blob || null;
     }
 
     /**

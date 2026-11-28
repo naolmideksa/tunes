@@ -1,14 +1,10 @@
 //js/ui-interactions.js
 import {
-    SVG_CLOSE,
-    SVG_BIN,
-    SVG_HEART,
-    SVG_DOWNLOAD,
     formatTime,
     getTrackTitle,
     getTrackArtists,
     escapeHtml,
-    createQualityBadgeHTML,
+    hasExplicitContent,
     trackDataStore,
     hapticLight,
     hapticMedium,
@@ -118,20 +114,67 @@ export function initializeUIInteractions(player, api, ui) {
         }
     });
 
+    // Equal Lucide icons for Queue actions (16x16, identical 1.8 stroke weight)
+    const QUEUE_ICON_HEART =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="heart-icon"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>';
+    const QUEUE_ICON_HEART_FILLED =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="heart-icon filled"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>';
+    const QUEUE_ICON_DELETE =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
+
+    // Queue panel grabber drag & tap-to-close
+    const queueGrabber = document.getElementById('close-side-panel-grabber');
+    const sidePanelEl = document.getElementById('side-panel');
+    if (queueGrabber && sidePanelEl) {
+        let dragStartY = 0;
+        let dragDist = 0;
+        let isDragging = false;
+        let activePointerId = null;
+
+        queueGrabber.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 && e.pointerType === 'mouse') return;
+            e.stopPropagation();
+            isDragging = true;
+            activePointerId = e.pointerId;
+            dragStartY = e.clientY;
+            dragDist = 0;
+            queueGrabber.setPointerCapture?.(e.pointerId);
+            sidePanelEl.style.transition = 'none';
+        });
+
+        queueGrabber.addEventListener('pointermove', (e) => {
+            if (!isDragging || e.pointerId !== activePointerId) return;
+            e.stopPropagation();
+            dragDist = Math.max(0, e.clientY - dragStartY);
+            if (dragDist > 0) {
+                const pct = Math.min(dragDist / 320, 1);
+                sidePanelEl.style.transform = `translateY(${dragDist}px)`;
+                sidePanelEl.style.opacity = String(1 - pct * 0.45);
+            }
+        });
+
+        const endQueueGrab = (e) => {
+            if (!isDragging || e.pointerId !== activePointerId) return;
+            e.stopPropagation();
+            isDragging = false;
+            activePointerId = null;
+            if (dragDist >= 60 || dragDist < 8) {
+                sidePanelManager.close();
+            } else {
+                sidePanelEl.style.transition = 'transform 0.18s ease-out, opacity 0.18s ease-out';
+                sidePanelEl.style.transform = '';
+                sidePanelEl.style.opacity = '';
+            }
+            dragDist = 0;
+        };
+
+        queueGrabber.addEventListener('pointerup', endQueueGrab);
+        queueGrabber.addEventListener('pointercancel', endQueueGrab);
+    }
+
     // Queue panel
     const renderQueueControls = (container) => {
-        const currentQueue = player.getCurrentQueue();
-        const showActionBtns = currentQueue.length > 0;
-
-        container.innerHTML = `
-            <button id="close-side-panel-btn" class="btn-icon" title="Close">
-                ${SVG_CLOSE}
-            </button>
-        `;
-
-        container.querySelector('#close-side-panel-btn').addEventListener('click', () => {
-            sidePanelManager.close();
-        });
+        container.innerHTML = '';
     };
 
     const renderQueueContent = (container) => {
@@ -142,44 +185,38 @@ export function initializeUIInteractions(player, api, ui) {
             return;
         }
 
-        const html = currentQueue
+        const rowsHtml = currentQueue
             .map((track, index) => {
                 const isPlaying = index === player.currentQueueIndex;
                 const trackTitle = getTrackTitle(track);
                 const trackArtists = getTrackArtists(track, { fallback: 'Unknown' });
-                const qualityBadge = createQualityBadgeHTML(track);
+                const coverId = track.album?.cover || track.cover || '';
+                const coverUrl = coverId ? api.getCoverUrl(coverId, '160') : '/assets/default.png';
+                const explicitBadge = hasExplicitContent(track) ? '<span class="explicit-badge" title="Explicit">E</span>' : '';
+                const durationHTML = track.duration ? `<div class="boxy-track-duration">${formatTime(track.duration)}</div>` : '';
 
-                const canMoveUp = index > 0;
-                const canMoveDown = index < currentQueue.length - 1;
                 return `
-                <div class="queue-track-item ${isPlaying ? 'playing' : ''}" data-queue-index="${index}" data-track-id="${track.id}" draggable="true">
-                    <div class="drag-handle">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <line x1="5" y1="8" x2="19" y2="8"></line>
-                            <line x1="5" y1="16" x2="19" y2="16"></line>
-                        </svg>
-                    </div>
-                    <div class="track-item-info">
-                        <img src="${api.getCoverUrl(track.album?.cover)}"
-                             class="track-item-cover" loading="lazy" onerror="window.__imgErr(this)">
-                        <div class="track-item-details">
-                            <div class="title">${escapeHtml(trackTitle)} ${qualityBadge}</div>
-                            <div class="artist">${escapeHtml(trackArtists)}</div>
+                <div class="track-item boxy-track-row queue-track-item ${isPlaying ? 'playing' : ''}" data-queue-index="${index}" data-track-id="${track.id}" draggable="true">
+                    <span class="boxy-track-rank drag-handle" title="Drag to reorder">${String(index + 1).padStart(2, '0')}</span>
+                    <div class="boxy-track-thumb-wrap">
+                        <img src="${coverUrl}" alt="" class="boxy-track-thumb" loading="lazy" onerror="window.__imgErr(this)">
+                        <div class="boxy-track-play-hover">
+                            <span class="material-symbols-rounded">play_arrow</span>
                         </div>
                     </div>
-                    <div class="track-item-duration">${formatTime(track.duration)}</div>
+                    <div class="boxy-track-info">
+                        <div class="boxy-track-title" title="${escapeHtml(trackTitle)}">
+                            <span>${escapeHtml(trackTitle)}</span>${explicitBadge}
+                        </div>
+                        <div class="boxy-track-artist" title="${escapeHtml(trackArtists)}">${escapeHtml(trackArtists)}</div>
+                    </div>
+                    ${durationHTML}
                     <div class="queue-item-actions">
-                        <button class="queue-move-btn queue-move-up" data-queue-index="${index}" title="Move up" ${!canMoveUp ? 'disabled' : ''} aria-label="Move up">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
+                        <button class="queue-action-btn queue-like-btn" data-action="toggle-like" type="button" title="Add to Liked" aria-label="Add to Liked">
+                            ${QUEUE_ICON_HEART}
                         </button>
-                        <button class="queue-move-btn queue-move-down" data-queue-index="${index}" title="Move down" ${!canMoveDown ? 'disabled' : ''} aria-label="Move down">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
-                        </button>
-                        <button class="queue-like-btn" data-action="toggle-like" title="Add to Liked">
-                            ${SVG_HEART}
-                        </button>
-                        <button class="queue-remove-btn" data-track-index="${index}" title="Remove from queue">
-                            ${SVG_BIN}
+                        <button class="queue-action-btn queue-remove-btn" data-track-index="${index}" type="button" title="Remove from queue" aria-label="Remove from queue">
+                            ${QUEUE_ICON_DELETE}
                         </button>
                     </div>
                 </div>
@@ -187,7 +224,13 @@ export function initializeUIInteractions(player, api, ui) {
             })
             .join('');
 
-        container.innerHTML = html;
+        container.innerHTML = `
+            <div class="search-shelf-section search-songs-shelf queue-songs-shelf">
+                <div class="search-primary-songs">
+                    ${rowsHtml}
+                </div>
+            </div>
+        `;
 
         container.querySelectorAll('.queue-track-item').forEach(async (item) => {
             const index = parseInt(item.dataset.queueIndex);
@@ -199,9 +242,7 @@ export function initializeUIInteractions(player, api, ui) {
                 const { db } = await import('./db.js');
                 const isLiked = await db.isFavorite('track', track.id);
                 likeBtn.classList.toggle('active', isLiked);
-                likeBtn.innerHTML = isLiked
-                    ? SVG_HEART.replace('class="heart-icon"', 'class="heart-icon filled"')
-                    : SVG_HEART;
+                likeBtn.innerHTML = isLiked ? QUEUE_ICON_HEART_FILLED : QUEUE_ICON_HEART;
             }
 
             item.addEventListener('click', async (e) => {
@@ -209,22 +250,6 @@ export function initializeUIInteractions(player, api, ui) {
                 if (removeBtn) {
                     e.stopPropagation();
                     player.removeFromQueue(index);
-                    refreshQueuePanel();
-                    return;
-                }
-
-                const moveUpBtn = e.target.closest('.queue-move-up');
-                if (moveUpBtn && !moveUpBtn.disabled) {
-                    e.stopPropagation();
-                    player.moveInQueue(index, index - 1);
-                    refreshQueuePanel();
-                    return;
-                }
-
-                const moveDownBtn = e.target.closest('.queue-move-down');
-                if (moveDownBtn && !moveDownBtn.disabled) {
-                    e.stopPropagation();
-                    player.moveInQueue(index, index + 1);
                     refreshQueuePanel();
                     return;
                 }
@@ -243,9 +268,7 @@ export function initializeUIInteractions(player, api, ui) {
 
                         // Update button state
                         likeBtn.classList.toggle('active', added);
-                        likeBtn.innerHTML = added
-                            ? SVG_HEART.replace('class="heart-icon"', 'class="heart-icon filled"')
-                            : SVG_HEART;
+                        likeBtn.innerHTML = added ? QUEUE_ICON_HEART_FILLED : QUEUE_ICON_HEART;
 
                         showNotification(
                             added ? `Added to Liked: ${track.title}` : `Removed from Liked: ${track.title}`

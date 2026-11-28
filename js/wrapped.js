@@ -806,8 +806,8 @@ body.wrapped-active .now-playing-bar{display:none!important}
 body.wrapped-active .bottom-nav{display:none!important}
 body.wrapped-active .main-header{display:none!important}
 body.wrapped-active #mobile-tab-bar,body.wrapped-active .mobile-tab-bar{display:none!important}
-body.wrapped-active .main-content{padding:0!important;margin:0!important;height:100vh!important;max-height:100vh!important;overflow:hidden!important}
-body.wrapped-active #page-wrapped{position:fixed!important;inset:0!important;z-index:999!important;padding:0!important;margin:0!important}
+body.wrapped-active .main-content{padding:0!important;margin:0!important;height:100%!important;max-height:100%!important;overflow:hidden!important}
+body.wrapped-active #page-wrapped{position:fixed!important;top:0!important;bottom:0!important;left:50%!important;transform:translateX(-50%)!important;width:100%!important;max-width:440px!important;z-index:2280!important;padding:0!important;margin:0!important;overflow:hidden!important}
 
 /* ═══ Base ═══ */
 #${CONTAINER_ID}{position:relative;width:100%;height:100vh;overflow:hidden;font-family:Montserrat,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}

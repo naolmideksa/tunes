@@ -23,6 +23,9 @@ export class SidePanelManager {
 
         if (renderControlsCallback) renderControlsCallback(this.controlsElement);
 
+        this.panel.style.transform = '';
+        this.panel.style.opacity = '';
+        this.panel.style.transition = '';
         this.panel.classList.add('active');
 
         if (renderContentCallback) await renderContentCallback(this.contentElement);
@@ -30,6 +33,9 @@ export class SidePanelManager {
     }
 
     close() {
+        this.panel.style.transition = '';
+        this.panel.style.transform = '';
+        this.panel.style.opacity = '';
         this.panel.classList.remove('active');
         this.currentView = null;
         // Optionally clear content after transition

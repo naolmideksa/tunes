@@ -14,9 +14,8 @@ import {
     hapticLight,
     hapticMedium,
 } from './utils.js';
-import { crossfadeSettings } from './storage.js';
+import { crossfadeSettings, equalizerSettings, visualizerSettings, downloadQualitySettings } from './storage.js';
 import { showNotification, downloadTrackWithMetadata, downloadAlbumAsZip, downloadPlaylistAsZip } from './downloads.js';
-import { downloadQualitySettings } from './storage.js';
 import { updateTabTitle, navigate } from './router.js';
 import { db } from './db.js';
 import { syncManager } from './accounts/supabaseSync.js';
@@ -39,7 +38,7 @@ export function initializePlayerEvents(player, audioPlayer, scrobbler, ui) {
 
     window.addEventListener('playback-gave-up', (e) => {
         const trackTitle = e.detail?.trackTitle || 'Track';
-        showNotification(`Couldn't play "${trackTitle}", skipping…`);
+        console.warn(`[Playback] Gave up on "${trackTitle}"`);
     });
 
     // Sync UI with player state on load
@@ -62,11 +61,14 @@ export function initializePlayerEvents(player, audioPlayer, scrobbler, ui) {
         player._errorRetryCount = 0;
         player._playRetryCount = 0;
 
-        // Initialize audio context manager for EQ (only once)
-        if (!audioContextManager.isReady()) {
-            audioContextManager.init(audioPlayer);
+        // Only attach Web Audio EQ/Analyser graph when EQ or visualizer is actually enabled;
+        // skipping createMediaElementSource keeps native playback hardware-buffered & glitch-free.
+        if (equalizerSettings.isEnabled() || visualizerSettings.isEnabled()) {
+            if (!audioContextManager.isReady()) {
+                audioContextManager.init(audioPlayer);
+            }
+            audioContextManager.resume();
         }
-        audioContextManager.resume();
 
         if (player.currentTrack) {
             // Scrobble
@@ -163,6 +165,11 @@ export function initializePlayerEvents(player, audioPlayer, scrobbler, ui) {
     });
 
     audioPlayer.addEventListener('loadedmetadata', () => {
+        if (Number.isFinite(player._pendingSeekTime) && player._pendingSeekTime > 0 && Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0) {
+            const target = Math.min(player._pendingSeekTime, audioPlayer.duration);
+            player._pendingSeekTime = null;
+            try { audioPlayer.currentTime = target; } catch {}
+        }
         const totalDurationEl = document.getElementById('total-duration');
         if (totalDurationEl) {
             if (player.currentTrack?.isRadio || !isFinite(audioPlayer.duration)) {
@@ -174,54 +181,111 @@ export function initializePlayerEvents(player, audioPlayer, scrobbler, ui) {
         player.updateMediaSessionPositionState();
     });
 
-    audioPlayer.addEventListener('error', async (e) => {
-        console.error('Audio playback error:', e);
-        playPauseBtn.innerHTML = SVG_PLAY;
-        player.cancelCrossfade();
+    let _stallTimer = null;
+    const clearStallTimer = () => {
+        if (_stallTimer) {
+            clearTimeout(_stallTimer);
+            _stallTimer = null;
+        }
+    };
 
-        if (!player.currentTrack) return;
+    const isWithinSeekGrace = () =>
+        audioPlayer.seeking || (Date.now() - (player._lastSeekAt || 0) < 3500);
 
+    const recoverMidStream = async (reason) => {
+        clearStallTimer();
+        if (!player.currentTrack || player._isLoadingTrack || player.isFallbackRetry) return;
         const track = player.currentTrack;
-        const currentQuality = player.quality;
+        if (track.isLocal || track.isTracker || track.isRadio) return;
 
-        // Invalidate cached URLs for this track so retries get fresh ones
-        if (track.id) {
-            player.api.clearStreamCache(track.id);
-            player.preloadCache.delete(track.id);
+        // If error fired immediately during a seek abort, let a brief seek settle first
+        if (reason === 'error' && isWithinSeekGrace()) {
+            await new Promise((r) => setTimeout(r, 250));
+            if (audioPlayer.readyState >= 2 && !audioPlayer.error) return;
         }
 
-        // Try quality fallback once: HI_RES_LOSSLESS → LOSSLESS
-        if (
-            currentQuality === 'HI_RES_LOSSLESS' &&
-            !track.isLocal && !track.isTracker &&
-            !player.isFallbackRetry
-        ) {
-            player.isFallbackRetry = true;
+        player.isFallbackRetry = true;
+        const resumeTime = Number.isFinite(player._pendingSeekTime)
+            ? player._pendingSeekTime
+            : (audioPlayer.currentTime || 0);
+        const wasPaused = audioPlayer.paused;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
             try {
-                const newStreamUrl = await player.api.getStreamUrl(track.id, 'LOSSLESS');
-                if (newStreamUrl) {
+                if (track.id) {
+                    player.api.clearStreamCache(track.id);
+                    player.preloadCache.delete(track.id);
+                }
+                const newStreamUrl = await player.api.getStreamUrl(track, 'LOSSLESS', {
+                    preferDirect: attempt === 1,
+                    skipCache: true,
+                });
+                if (newStreamUrl && !newStreamUrl.startsWith('blob:')) {
                     if (player.dashInitialized) {
                         player.dashPlayer.reset();
                         player.dashInitialized = false;
                     }
+                    player._pendingSeekTime = resumeTime > 0 ? resumeTime : null;
                     audioPlayer.src = newStreamUrl;
                     audioPlayer.load();
-                    await audioPlayer.play();
-                    setTimeout(() => { player.isFallbackRetry = false; }, 5000);
+                    await player._waitForCanPlay(15000);
+                    if (resumeTime > 0 && Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0) {
+                        player._pendingSeekTime = null;
+                        try { audioPlayer.currentTime = Math.min(resumeTime, audioPlayer.duration); } catch {}
+                    }
+                    if (!wasPaused) {
+                        await audioPlayer.play();
+                    }
+                    setTimeout(() => { player.isFallbackRetry = false; }, 1500);
                     return;
                 }
             } catch (fallbackError) {
-                console.error('Quality fallback failed:', fallbackError);
+                console.warn(`Mid-stream ${reason} recovery attempt ${attempt + 1} failed:`, fallbackError);
             }
         }
 
         player.isFallbackRetry = false;
+        // Never skip to the next track when a user seek / stall fails cleanly
+    };
 
-        // Let the player's own retry mechanism handle it via playTrackFromQueue
-        const trackTitle = track.title || 'Track';
-        showNotification(`Couldn't play "${trackTitle}", skipping…`);
-        player._playRetryCount = 0;
-        setTimeout(() => player.playNext(), 500);
+    const scheduleStallRecovery = () => {
+        if (_stallTimer || audioPlayer.paused || audioPlayer.ended || player._isLoadingTrack) return;
+        if (isWithinSeekGrace()) return;
+        _stallTimer = setTimeout(() => {
+            _stallTimer = null;
+            if (!audioPlayer.paused && !audioPlayer.ended && !player._isLoadingTrack && !isWithinSeekGrace() && audioPlayer.readyState < 3) {
+                recoverMidStream('stall');
+            }
+        }, 12000);
+    };
+
+    audioPlayer.addEventListener('seeking', clearStallTimer);
+    audioPlayer.addEventListener('seeked', () => {
+        clearStallTimer();
+        if (!audioPlayer.paused && audioPlayer.readyState < 3) {
+            scheduleStallRecovery();
+        }
+    });
+    audioPlayer.addEventListener('waiting', scheduleStallRecovery);
+    audioPlayer.addEventListener('stalled', scheduleStallRecovery);
+    audioPlayer.addEventListener('playing', clearStallTimer);
+    audioPlayer.addEventListener('timeupdate', clearStallTimer);
+    audioPlayer.addEventListener('pause', clearStallTimer);
+    audioPlayer.addEventListener('ended', clearStallTimer);
+
+    audioPlayer.addEventListener('error', async (e) => {
+        console.error('Audio playback error:', e);
+        playPauseBtn.innerHTML = SVG_PLAY;
+        player.cancelCrossfade();
+        clearStallTimer();
+
+        if (!player.currentTrack) return;
+        if (player._isLoadingTrack) {
+            // playTrackFromQueue() is already catching and retrying
+            return;
+        }
+
+        await recoverMidStream('error');
     });
 
     playPauseBtn.addEventListener('click', () => { hapticMedium(); player.handlePlayPause(); });
@@ -291,31 +355,35 @@ function initializeSmoothSliders(audioPlayer, player) {
     const volumeBtn = document.getElementById('volume-btn');
 
     let isSeeking = false;
-    let wasPlaying = false;
     let isAdjustingVolume = false;
     let lastSeekPosition = 0;
+    let lastDragCommitAt = 0;
+
+    const getSeekDuration = () =>
+        (Number.isFinite(audioPlayer.duration) && audioPlayer.duration > 0)
+            ? audioPlayer.duration
+            : (player.currentTrack?.duration || 0);
 
     const seek = (bar, event, setter) => {
         const rect = bar.getBoundingClientRect();
+        if (!rect.width) return;
         const position = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
         setter(position);
     };
 
     const updateSeekUI = (position) => {
-        if (!isNaN(audioPlayer.duration)) {
+        const duration = getSeekDuration();
+        if (duration > 0) {
             progressFill.style.width = `${position * 100}%`;
             if (currentTimeEl) {
-                currentTimeEl.textContent = formatTime(position * audioPlayer.duration);
+                currentTimeEl.textContent = formatTime(position * duration);
             }
         }
     };
 
-    // Progress bar with smooth dragging
+    // Progress bar with smooth dragging (do NOT pause audio on mousedown/touchstart)
     progressBar.addEventListener('mousedown', (e) => {
         isSeeking = true;
-        wasPlaying = !audioPlayer.paused;
-        if (wasPlaying) audioPlayer.pause();
-
         seek(progressBar, e, (position) => {
             lastSeekPosition = position;
             updateSeekUI(position);
@@ -326,16 +394,15 @@ function initializeSmoothSliders(audioPlayer, player) {
     progressBar.addEventListener('touchstart', (e) => {
         e.preventDefault();
         isSeeking = true;
-        wasPlaying = !audioPlayer.paused;
-        if (wasPlaying) audioPlayer.pause();
 
         const touch = e.touches[0];
         const rect = progressBar.getBoundingClientRect();
+        if (!rect.width) return;
         const position = Math.max(0, Math.min(1, (touch.clientX - rect.left) / rect.width));
 
         lastSeekPosition = position;
         updateSeekUI(position);
-    });
+    }, { passive: false });
 
     document.addEventListener('mousemove', (e) => {
         if (isSeeking) {
@@ -362,6 +429,7 @@ function initializeSmoothSliders(audioPlayer, player) {
         if (isSeeking) {
             const touch = e.touches[0];
             const rect = progressBar.getBoundingClientRect();
+            if (!rect.width) return;
             const position = Math.max(0, Math.min(1, (touch.clientX - rect.left) / rect.width));
 
             lastSeekPosition = position;
@@ -382,49 +450,37 @@ function initializeSmoothSliders(audioPlayer, player) {
         }
     });
 
-    document.addEventListener('mouseup', () => {
-        if (isSeeking) {
-            // Commit the seek
-            if (!isNaN(audioPlayer.duration)) {
-                audioPlayer.currentTime = lastSeekPosition * audioPlayer.duration;
-                player.updateMediaSessionPositionState();
-                if (wasPlaying) audioPlayer.play();
-            }
-            isSeeking = false;
+    const commitProgressSeek = () => {
+        if (!isSeeking) return;
+        const duration = getSeekDuration();
+        if (duration > 0) {
+            lastDragCommitAt = Date.now();
+            player.seekToTime(lastSeekPosition * duration);
         }
+        isSeeking = false;
+    };
 
+    document.addEventListener('mouseup', () => {
+        commitProgressSeek();
         if (isAdjustingVolume) {
             isAdjustingVolume = false;
         }
     });
 
     document.addEventListener('touchend', () => {
-        if (isSeeking) {
-            if (!isNaN(audioPlayer.duration)) {
-                audioPlayer.currentTime = lastSeekPosition * audioPlayer.duration;
-                player.updateMediaSessionPositionState();
-                if (wasPlaying) audioPlayer.play();
-            }
-            isSeeking = false;
-        }
-
+        commitProgressSeek();
         if (isAdjustingVolume) {
             isAdjustingVolume = false;
         }
     });
 
     progressBar.addEventListener('click', (e) => {
-        if (!isSeeking) {
-            // Only handle click if not result of a drag release
+        if (!isSeeking && Date.now() - lastDragCommitAt > 300) {
             seek(progressBar, e, (position) => {
-                if (!isNaN(audioPlayer.duration) && audioPlayer.duration > 0 && audioPlayer.duration !== Infinity) {
-                    audioPlayer.currentTime = position * audioPlayer.duration;
-                    player.updateMediaSessionPositionState();
-                } else if (player.currentTrack && player.currentTrack.duration) {
-                    const targetTime = position * player.currentTrack.duration;
-                    const progressFill = document.querySelector('.progress-fill');
-                    if (progressFill) progressFill.style.width = `${position * 100}%`;
-                    player.playTrackFromQueue(targetTime);
+                const duration = getSeekDuration();
+                if (duration > 0) {
+                    updateSeekUI(position);
+                    player.seekToTime(position * duration);
                 }
             });
         }
@@ -1160,12 +1216,8 @@ export async function handleTrackAction(
 async function updateContextMenuLikeState(contextMenu, contextTrack) {
     if (!contextMenu || !contextTrack) return;
 
-    const likeItem = contextMenu.querySelector('li[data-action="toggle-like"]');
-    if (likeItem) {
-        const { db } = await import('./db.js');
-        const isLiked = await db.isFavorite('track', contextTrack.id);
-        likeItem.textContent = isLiked ? 'Unlike' : 'Like';
-    }
+    const type = contextMenu._contextType || 'track';
+    const itemId = contextTrack.id || contextTrack.uuid;
 
     const trackMixItem = contextMenu.querySelector('li[data-action="track-mix"]');
     if (trackMixItem) {
@@ -1173,15 +1225,20 @@ async function updateContextMenuLikeState(contextMenu, contextTrack) {
         trackMixItem.style.display = hasMix ? 'block' : 'none';
     }
 
-    // Show/hide "Open Original URL" only for unreleased/tracker tracks
     const openOriginalUrlItem = contextMenu.querySelector('li[data-action="open-original-url"]');
     if (openOriginalUrlItem) {
         const isUnreleased = contextTrack.isTracker || (contextTrack.trackerInfo && contextTrack.trackerInfo.sourceUrl);
         openOriginalUrlItem.style.display = isUnreleased ? 'block' : 'none';
     }
 
-    // Filter items based on type
-    const type = contextMenu._contextType || 'track';
+    let isLiked = false;
+    try {
+        const { db } = await import('./db.js');
+        const favType = type === 'user-playlist' ? 'playlist' : type;
+        if (itemId) isLiked = await db.isFavorite(favType, itemId);
+    } catch {}
+
+    // Filter items based on type and preserve accurate Like/Unlike labels
     contextMenu.querySelectorAll('li[data-action]').forEach((item) => {
         const filter = item.dataset.typeFilter;
         if (filter) {
@@ -1191,11 +1248,17 @@ async function updateContextMenuLikeState(contextMenu, contextTrack) {
             item.style.display = 'block';
         }
 
-        // Update labels for Like/Save
         if (item.dataset.action === 'toggle-like') {
-            const labelKey = `label${type.charAt(0).toUpperCase() + type.slice(1).replace('User-playlist', 'Playlist')}`;
-            const label = item.dataset[labelKey] || item.dataset.labelTrack || 'Like';
-            item.textContent = label;
+            if (isLiked) {
+                item.textContent = type === 'album'
+                    ? 'Remove album from library'
+                    : (type === 'playlist' || type === 'user-playlist')
+                        ? 'Remove playlist from library'
+                        : 'Unlike';
+            } else {
+                const labelKey = `label${type.charAt(0).toUpperCase() + type.slice(1).replace('User-playlist', 'Playlist')}`;
+                item.textContent = item.dataset[labelKey] || item.dataset.labelTrack || 'Like';
+            }
         }
     });
 }
@@ -1642,32 +1705,35 @@ function positionMenu(menu, x, y, anchorRect = null) {
 
     const menuWidth = menu.offsetWidth;
     const menuHeight = menu.offsetHeight;
-    const windowWidth = window.innerWidth;
-    const windowHeight = window.innerHeight;
+    const chassisRect = document.querySelector('.app-container')?.getBoundingClientRect();
+    const minLeft = chassisRect ? chassisRect.left + 8 : 8;
+    const maxRight = chassisRect ? chassisRect.right - 8 : window.innerWidth - 10;
+    const minTop = chassisRect ? chassisRect.top + 8 : 8;
+    const maxBottom = chassisRect ? chassisRect.bottom - 8 : window.innerHeight - 10;
 
     let left = x;
     let top = y;
 
     if (anchorRect) {
-        // Adjust horizontal position if it overflows right
-        if (left + menuWidth > windowWidth - 10) {
-            // 10px buffer
+        if (left + menuWidth > maxRight) {
             left = anchorRect.right - menuWidth;
-            if (left < 10) left = 10;
         }
-        // Adjust vertical position if it overflows bottom
-        if (top + menuHeight > windowHeight - 10) {
+        if (left < minLeft) left = minLeft;
+        if (left + menuWidth > maxRight) left = Math.max(minLeft, maxRight - menuWidth);
+
+        if (top + menuHeight > maxBottom) {
             top = anchorRect.top - menuHeight - 5;
         }
+        if (top < minTop) top = minTop;
     } else {
-        // Adjust horizontal position if it overflows right
-        if (left + menuWidth > windowWidth - 10) {
-            left = windowWidth - menuWidth - 10;
+        if (left + menuWidth > maxRight) {
+            left = Math.max(minLeft, maxRight - menuWidth);
         }
-        // Adjust vertical position if it overflows bottom
-        if (top + menuHeight > windowHeight - 10) {
-            top = y - menuHeight;
+        if (left < minLeft) left = minLeft;
+        if (top + menuHeight > maxBottom) {
+            top = Math.max(minTop, y - menuHeight);
         }
+        if (top < minTop) top = minTop;
     }
 
     menu.style.top = `${top}px`;

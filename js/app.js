@@ -1,6 +1,6 @@
 //js/app.js
 import { LosslessAPI } from './api.js';
-import { apiSettings, themeManager, downloadQualitySettings, sidebarSettings } from './storage.js';
+import { apiSettings, themeManager, streamingQualitySettings, downloadQualitySettings, sidebarSettings } from './storage.js';
 import { UIRenderer } from './ui.js';
 import { Player } from './player.js';
 import { LyricsManager, openLyricsFullscreen, closeLyricsFullscreen, isLyricsOpen, updateLyricsTrack, initLyricsOverlayGestures } from './lyrics.js';
@@ -248,8 +248,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         document.body.classList.add('native-app');
     }
 
-    // Streaming quality hardcoded to LOW
-    const player = new Player(audioPlayer, api, 'LOW');
+    // Default streaming quality: 320kbps (HIGH) with automatic FLAC fallback when needed
+    const player = new Player(audioPlayer, api, streamingQualitySettings.getQuality());
 
     const ui = new UIRenderer(api, player);
     const scrobbler = { isAuthenticated: () => false, updateNowPlaying: () => {}, scrobble: () => {}, loveTrack: () => {} };
